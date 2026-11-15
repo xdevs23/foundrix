@@ -22,33 +22,27 @@ let
       pkgsUnstable.llama-cpp;
 
   rocmScript = config.foundrix.hardware.gpu.amd.rocmScript;
+
+  # llama-cli as `name` and llama-server as `name-server`, both offloading every layer to the GPU.
+  gpuOffloadWrappers =
+    writeScript: name:
+    lib.mapAttrsToList
+      (
+        wrapperName: program:
+        writeScript wrapperName ''
+          exec ${lib.getExe' llamaPackage program} -ngl 99 "$@"
+        ''
+      )
+      {
+        ${name} = "llama-cli";
+        "${name}-server" = "llama-server";
+      };
 in
 {
   environment.systemPackages = [
     llamaPackage
   ]
-  ++ (lib.optionals amdGpuSupport [
-    (rocmScript "llama-rocm" ''
-      exec ${lib.getExe' llamaPackage "llama-cli"} -ngl 99 "$@"
-    '')
-    (rocmScript "llama-rocm-server" ''
-      exec ${lib.getExe' llamaPackage "llama-server"} -ngl 99 "$@"
-    '')
-  ])
-  ++ (lib.optionals intelGpuSupport [
-    (pkgs.writeShellScriptBin "llama-intel" ''
-      exec ${lib.getExe' llamaPackage "llama-cli"} -ngl 99 "$@"
-    '')
-    (pkgs.writeShellScriptBin "llama-intel" ''
-      exec ${lib.getExe' llamaPackage "llama-server"} -ngl 99 "$@"
-    '')
-  ])
-  ++ [
-    (pkgs.writeShellScriptBin "llama-vulkan" ''
-      exec ${lib.getExe' llamaPackage "llama-cli"} -ngl 99 "$@"
-    '')
-    (pkgs.writeShellScriptBin "llama-vulkan" ''
-      exec ${lib.getExe' llamaPackage "llama-server"} -ngl 99 "$@"
-    '')
-  ];
+  ++ lib.optionals amdGpuSupport (gpuOffloadWrappers rocmScript "llama-rocm")
+  ++ lib.optionals intelGpuSupport (gpuOffloadWrappers pkgs.writeShellScriptBin "llama-intel")
+  ++ gpuOffloadWrappers pkgs.writeShellScriptBin "llama-vulkan";
 }
