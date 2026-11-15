@@ -30,7 +30,6 @@
     foundrixModules.config.graphics.cursors.breezex-rosepine
     foundrixModules.config.graphics.fonts.adwaita-sans
     foundrixModules.config.home-jdk
-    foundrixModules.components.llama-cpp
   ];
 }
 ```
