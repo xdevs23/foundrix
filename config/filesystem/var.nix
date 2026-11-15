@@ -1,5 +1,6 @@
 {
   config,
+  options,
   lib,
   pkgs,
   namespaced,
@@ -109,17 +110,11 @@ in
       })
 
       (lib.mkIf cfg.persistSshHostKeys {
-        services.openssh.hostKeys = lib.mkForce [
-          {
-            type = "rsa";
-            bits = 4096;
-            path = "/var/etc/ssh/ssh_host_rsa_key";
-          }
-          {
-            type = "ed25519";
-            path = "/var/etc/ssh/ssh_host_ed25519_key";
-          }
-        ];
+        services.openssh.hostKeys = lib.mkForce (
+          map (
+            key: key // { path = "/var/etc/ssh/${baseNameOf key.path}"; }
+          ) options.services.openssh.hostKeys.default
+        );
 
         systemd.tmpfiles.settings."var-etc-ssh"."/var/etc/ssh".d = {
           mode = "0755";

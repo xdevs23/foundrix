@@ -1,6 +1,8 @@
 {
   lib,
   rustPlatform,
+  pkg-config,
+  zstd,
 }:
 rustPlatform.buildRustPackage {
   pname = "flasher-tui";
@@ -9,6 +11,9 @@ rustPlatform.buildRustPackage {
   src = ./.;
 
   cargoLock.lockFile = ./Cargo.lock;
+
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ zstd ];
 
   meta = {
     description = "TUI for selecting a target disk and flashing a system image";
