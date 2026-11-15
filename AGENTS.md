@@ -12,10 +12,6 @@ with `lib.versionAtLeast lib.version "<threshold>"` so the module still
 evaluates on NixOS 26.05. Set legacy values explicitly to silence
 state-version-gated warnings without changing behavior.
 
-See [docs/release-compat.md](docs/release-compat.md) for the idiom, the
-threshold to use, when a check is not needed, and how to remove checks once a
-release leaves the supported list.
-
 ## Other references
 
 - [docs/traits.md](docs/traits.md) — cross-module capability announcements
