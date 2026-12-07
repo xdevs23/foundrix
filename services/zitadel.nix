@@ -1026,7 +1026,6 @@ in
           Path("/run/zitadel/admin-password.yaml").write_text(json.dumps({
               "FirstInstance": {"Org": {"Human": {"Password": admin_password}}}
           }))
-          print(f"Admin password: {admin_password}")
         '';
       };
     };
