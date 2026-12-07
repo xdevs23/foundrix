@@ -17,6 +17,15 @@
 # idle, so an unreachable server costs nothing between backups, never holds up
 # a boot, and nothing can fill or corrupt the image while no backup is running.
 #
+# With `encryption.enable`, the image is a LUKS2 container holding the btrfs,
+# opened as /dev/mapper/backup-smb for as long as the image is mounted. The
+# passphrase is an operator secret of its own. `image.size` stays the size of
+# the image file, so the usable filesystem is one LUKS2 header smaller.
+# Restoring onto a fresh server with the same configuration needs only the
+# share credentials and a copy of the passphrase kept off the host. Re-entering
+# the passphrase with `operator-secrets-tui --edit` changes only the host's copy
+# and does not re-key an image that already exists.
+#
 # Why one unit is generated at runtime. Which server and which share are
 # operator facts, not deployment ones: they are collected once at first boot
 # and cannot be known when the system is built. A mount unit cannot take its
@@ -69,6 +78,16 @@ let
   resizeDir = "/run/backup-smb-resize";
 
   imageFile = "${shareMountPoint}/${cfg.image.name}";
+
+  enc = cfg.encryption.enable;
+  mapperName = "backup-smb";
+  mapperDevice = "/dev/mapper/${mapperName}";
+  mapperDeviceUnit = utils.escapeSystemdPath mapperDevice + ".device";
+  # Present only while the mapping was opened by the image service, so an
+  # operator who opened it by hand for a rescue never has it closed under them.
+  mapperOwnedMarker = "${runtimeDir}/mapper-owned";
+  passphraseFile =
+    config.foundrix.services.operator-secrets.secrets.backup-smb-encryption.fields.passphrase.path;
 
   # The one durable file this destination is configured from. Read back out of
   # the secret instead of being restated, so its location is defined once.
@@ -143,16 +162,196 @@ let
     '';
   };
 
+  closeImage = pkgs.writeShellApplication {
+    name = "backup-smb-image-close";
+    runtimeInputs = with pkgs; [
+      coreutils
+      cryptsetup
+    ];
+    text = ''
+      if [ -e "${mapperOwnedMarker}" ]; then
+        if [ -e "${mapperDevice}" ]; then
+          cryptsetup close "${mapperName}"
+        fi
+        rm -f "${mapperOwnedMarker}"
+      fi
+    '';
+  };
+
+  createPlainImage = ''
+    if [ -f "${imageFile}" ]; then
+      fs_type=$(blkid -p -o value -s TYPE "${imageFile}" 2> /dev/null || true)
+      if [ "$fs_type" = crypto_LUKS ]; then
+        echo "${imageFile} is LUKS-encrypted, but foundrix.services.backup.smb.encryption.enable is false. Set encryption.enable = true to keep using it, or rename or remove ${imageFile} on the share to start a new unencrypted image." >&2
+        exit 1
+      fi
+    fi
+
+    if [ ! -f "${imageFile}" ]; then
+      if [ "$target_bytes" -gt "$free_bytes" ]; then
+        echo "not enough room on the share for a ${cfg.image.size} image ($free_bytes bytes free)" >&2
+        exit 1
+      fi
+      echo "Creating a ${cfg.image.size} filesystem image at ${imageFile}"
+      trap 'rm -f "$staging_image"' EXIT
+      # Sparse: the file reads as its full size but occupies only what has
+      # been written, which is what matters on a share billed by usage.
+      truncate -s "$target_bytes" "$staging_image"
+      mkfs.btrfs -L backup-smb "$staging_image"
+      mv "$staging_image" "${imageFile}"
+      exit 0
+    fi
+
+    current_bytes=$(stat -c %s "${imageFile}")
+    if [ "$current_bytes" -eq "$target_bytes" ]; then
+      exit 0
+    fi
+
+    mkdir -p ${resizeDir}
+    trap 'umount ${resizeDir} 2> /dev/null || true' EXIT
+
+    if [ "$target_bytes" -gt "$current_bytes" ]; then
+      if [ "$((target_bytes - current_bytes))" -gt "$free_bytes" ]; then
+        echo "cannot grow the image to ${cfg.image.size}, the share has only $free_bytes bytes free; keeping the current size" >&2
+        exit 0
+      fi
+      # Growing: extend the file first, then let the filesystem claim the new
+      # space. It has to be mounted for that, so it is attached out of the way.
+      echo "Growing the image from $current_bytes to $target_bytes bytes"
+      truncate -s "$target_bytes" "${imageFile}"
+      mount "${imageFile}" ${resizeDir}
+      btrfs filesystem resize max ${resizeDir}
+      umount ${resizeDir}
+    else
+      # Shrinking is the reverse order: the filesystem gives the space back
+      # before the file may be truncated, or the truncation cuts off blocks
+      # the filesystem still believes it owns.
+      echo "Shrinking the image from $current_bytes to $target_bytes bytes"
+      mount "${imageFile}" ${resizeDir}
+      if btrfs filesystem resize "$target_bytes" ${resizeDir}; then
+        umount ${resizeDir}
+        truncate -s "$target_bytes" "${imageFile}"
+      else
+        # btrfs refuses to shrink below what its data occupies.
+        echo "cannot shrink the filesystem, not enough free space inside it; keeping the current size" >&2
+        umount ${resizeDir}
+      fi
+    fi
+  '';
+
+  # Leaves the mapping open on success, for the mount unit to attach. On
+  # failure the service's stop step closes it.
+  createEncryptedImage = ''
+    passphrase_file="''${CREDENTIALS_DIRECTORY:?the passphrase credential is missing}/passphrase"
+
+    if [ -e ${mapperDevice} ]; then
+      echo "${mapperDevice} is already open; refusing to reuse or close it. Close it with 'cryptsetup close ${mapperName}' once it is no longer needed." >&2
+      exit 1
+    fi
+
+    # cryptsetup exits with 2 when no key slot opens with the passphrase, see
+    # RETURN CODES in cryptsetup(8).
+    run_cryptsetup_with_passphrase() {
+      local status=0
+      cryptsetup --key-file "$passphrase_file" "$@" || status=$?
+      if [ "$status" -eq 2 ]; then
+        echo "the stored passphrase does not open ${imageFile}; re-enter it with 'operator-secrets-tui --edit backup-smb-encryption'" >&2
+        exit 1
+      fi
+      return "$status"
+    }
+
+    open_luks() {
+      run_cryptsetup_with_passphrase open --type luks2 --allow-discards "$1" ${mapperName}
+      mkdir -p ${runtimeDir}
+      : > ${mapperOwnedMarker}
+    }
+
+    if [ ! -f "${imageFile}" ]; then
+      if [ "$target_bytes" -gt "$free_bytes" ]; then
+        echo "not enough room on the share for a ${cfg.image.size} image ($free_bytes bytes free)" >&2
+        exit 1
+      fi
+      echo "Creating a ${cfg.image.size} encrypted filesystem image at ${imageFile}"
+      trap 'backup-smb-image-close || true; rm -f "$staging_image"' EXIT
+      truncate -s "$target_bytes" "$staging_image"
+      cryptsetup luksFormat --type luks2 --label backup-smb --batch-mode --key-file "$passphrase_file" "$staging_image"
+      open_luks "$staging_image"
+      mkfs.btrfs -L backup-smb ${mapperDevice}
+      # CIFS refuses to rename a file that is still open.
+      backup-smb-image-close
+      mv "$staging_image" "${imageFile}"
+      trap - EXIT
+      open_luks "${imageFile}"
+      exit 0
+    fi
+
+    if ! cryptsetup isLuks "${imageFile}"; then
+      echo "${imageFile} is not a LUKS image, but foundrix.services.backup.smb.encryption.enable is true. Set encryption.enable = false to keep using the unencrypted backups in it, or rename or move ${imageFile} on the share so the next run creates an encrypted image and sends a full backup into it." >&2
+      exit 1
+    fi
+
+    current_bytes=$(stat -c %s "${imageFile}")
+    if [ "$current_bytes" -eq "$target_bytes" ]; then
+      open_luks "${imageFile}"
+      exit 0
+    fi
+
+    mkdir -p ${resizeDir}
+    trap 'umount ${resizeDir} 2> /dev/null || true' EXIT
+
+    if [ "$target_bytes" -gt "$current_bytes" ]; then
+      run_cryptsetup_with_passphrase open --test-passphrase --type luks2 "${imageFile}"
+      if [ "$((target_bytes - current_bytes))" -gt "$free_bytes" ]; then
+        echo "cannot grow the image to ${cfg.image.size}, the share has only $free_bytes bytes free; keeping the current size" >&2
+        open_luks "${imageFile}"
+        exit 0
+      fi
+      echo "Growing the image from $current_bytes to $target_bytes bytes"
+      truncate -s "$target_bytes" "${imageFile}"
+      open_luks "${imageFile}"
+      mount ${mapperDevice} ${resizeDir}
+      btrfs filesystem resize max ${resizeDir}
+      umount ${resizeDir}
+    else
+      open_luks "${imageFile}"
+      header_bytes=$((current_bytes - $(blockdev --getsize64 ${mapperDevice})))
+      filesystem_bytes=$((target_bytes - header_bytes))
+      # Guarded because btrfs reads a leading minus as a relative shrink.
+      if [ "$filesystem_bytes" -le 0 ]; then
+        echo "${cfg.image.size} is smaller than the LUKS2 header of $header_bytes bytes; keeping the current size" >&2
+        exit 0
+      fi
+      echo "Shrinking the image from $current_bytes to $target_bytes bytes"
+      mount ${mapperDevice} ${resizeDir}
+      if btrfs filesystem resize "$filesystem_bytes" ${resizeDir}; then
+        umount ${resizeDir}
+        backup-smb-image-close
+        truncate -s "$target_bytes" "${imageFile}"
+        open_luks "${imageFile}"
+      else
+        echo "cannot shrink the filesystem, not enough free space inside it; keeping the current size" >&2
+        umount ${resizeDir}
+      fi
+    fi
+  '';
+
   # Creates the image on first use and matches it to the configured size on
   # every later run, so the size stays a declared fact and not something an
   # operator has to remember to change in two places.
   prepareImage = pkgs.writeShellApplication {
     name = "backup-smb-image";
-    runtimeInputs = with pkgs; [
-      coreutils
-      btrfs-progs
-      util-linux
-    ];
+    runtimeInputs =
+      with pkgs;
+      [
+        coreutils
+        btrfs-progs
+        util-linux
+      ]
+      ++ lib.optionals enc [
+        cryptsetup
+        closeImage
+      ];
     text = ''
       target_bytes=$(numfmt --from=iec "${cfg.image.size}")
 
@@ -175,57 +374,8 @@ let
 
       free_bytes=$(df --output=avail --block-size=1 "${shareMountPoint}" | tail -1)
 
-      if [ ! -f "${imageFile}" ]; then
-        if [ "$target_bytes" -gt "$free_bytes" ]; then
-          echo "not enough room on the share for a ${cfg.image.size} image ($free_bytes bytes free)" >&2
-          exit 1
-        fi
-        echo "Creating a ${cfg.image.size} filesystem image at ${imageFile}"
-        trap 'rm -f "$staging_image"' EXIT
-        # Sparse: the file reads as its full size but occupies only what has
-        # been written, which is what matters on a share billed by usage.
-        truncate -s "$target_bytes" "$staging_image"
-        mkfs.btrfs -L backup-smb "$staging_image"
-        mv "$staging_image" "${imageFile}"
-        exit 0
-      fi
-
-      current_bytes=$(stat -c %s "${imageFile}")
-      if [ "$current_bytes" -eq "$target_bytes" ]; then
-        exit 0
-      fi
-
-      mkdir -p ${resizeDir}
-      trap 'umount ${resizeDir} 2> /dev/null || true' EXIT
-
-      if [ "$target_bytes" -gt "$current_bytes" ]; then
-        if [ "$((target_bytes - current_bytes))" -gt "$free_bytes" ]; then
-          echo "cannot grow the image to ${cfg.image.size}, the share has only $free_bytes bytes free; keeping the current size" >&2
-          exit 0
-        fi
-        # Growing: extend the file first, then let the filesystem claim the new
-        # space. It has to be mounted for that, so it is attached out of the way.
-        echo "Growing the image from $current_bytes to $target_bytes bytes"
-        truncate -s "$target_bytes" "${imageFile}"
-        mount "${imageFile}" ${resizeDir}
-        btrfs filesystem resize max ${resizeDir}
-        umount ${resizeDir}
-      else
-        # Shrinking is the reverse order: the filesystem gives the space back
-        # before the file may be truncated, or the truncation cuts off blocks
-        # the filesystem still believes it owns.
-        echo "Shrinking the image from $current_bytes to $target_bytes bytes"
-        mount "${imageFile}" ${resizeDir}
-        if btrfs filesystem resize "$target_bytes" ${resizeDir}; then
-          umount ${resizeDir}
-          truncate -s "$target_bytes" "${imageFile}"
-        else
-          # btrfs refuses to shrink below what its data occupies.
-          echo "cannot shrink the filesystem, not enough free space inside it; keeping the current size" >&2
-          umount ${resizeDir}
-        fi
-      fi
-    '';
+    ''
+    + (if enc then createEncryptedImage else createPlainImage);
   };
 
   # Off by default, and `validateCredentials` explains why. When it is on, this
@@ -297,6 +447,22 @@ in
           well, on the next run.
         '';
       };
+    };
+
+    encryption.enable = lib.mkEnableOption "LUKS2 encryption of the backup filesystem image" // {
+      description = ''
+        Whether the backup filesystem image is a LUKS2 container, unlocked
+        with a passphrase collected as the operator secret
+        `backup-smb-encryption`.
+
+        `image.size` remains the size of the image file, so the usable btrfs
+        filesystem is one LUKS2 header smaller.
+
+        Restoring onto a fresh server with the same configuration requires
+        only the share credentials and a copy of the passphrase kept off the
+        host. Re-entering the passphrase with `operator-secrets-tui --edit`
+        updates only the host's copy and does not re-key an existing image.
+      '';
     };
 
     validateCredentials = lib.mkOption {
@@ -381,6 +547,18 @@ in
       requiredBy = [ "backup-smb-configure.service" ];
     };
 
+    # Not a field of the secret above: the configure service receives every
+    # field of that one as an environment variable.
+    foundrix.services.operator-secrets.secrets.backup-smb-encryption = lib.mkIf enc {
+      description = "Passphrase encrypting the SMB backup image. Keep a copy off this machine for restores; editing it here does not re-key an existing image.";
+      fields.passphrase = {
+        order = 10;
+        sensitive = true;
+        description = "LUKS2 passphrase for the backup image";
+      };
+      validateCommand = null;
+    };
+
     # An egress firewall only lets listed destinations out, and the server is
     # an operator fact this configuration never learns — so the allowance is by
     # port and not by host.
@@ -439,12 +617,14 @@ in
       conflicts = [
         imageAutomountUnit
         imageMountUnit
+        "backup-smb-image.service"
         shareAutomountUnit
         shareMountUnit
       ];
       after = [
         imageAutomountUnit
         imageMountUnit
+        "backup-smb-image.service"
         shareAutomountUnit
         shareMountUnit
         # A backup in progress is holding the mounts this tears down, so a
@@ -484,12 +664,37 @@ in
       # turns a race into an ordering: by the time this runs the share is
       # mounted, or it failed and this never runs at all.
       requires = [ shareMountUnit ];
-      after = [ shareMountUnit ];
-      unitConfig.ConditionPathExists = targetFile;
+      after = [ shareMountUnit ] ++ lib.optional enc config.foundrix.services.operator-secrets.service;
+      wants = lib.optional enc config.foundrix.services.operator-secrets.service;
+      # A switch must not cycle an image a backup is writing into.
+      restartIfChanged = false;
+      unitConfig = {
+        ConditionPathExists = targetFile;
+        # Gone with the image mount, so the share it holds open is released
+        # as soon as the image is.
+        StopWhenUnneeded = true;
+        # A failed start is retried on the next access, for example once a
+        # wrong passphrase has been re-entered.
+        StartLimitIntervalSec = 0;
+      };
       serviceConfig = {
         Type = "oneshot";
+        RemainAfterExit = true;
         ExecStart = lib.getExe prepareImage;
+        LoadCredential = lib.optional enc "passphrase:${passphraseFile}";
+        ExecStopPost = lib.optional enc (lib.getExe closeImage);
       };
+    };
+
+    # The image mount waits on the mapper device while the image service runs,
+    # and an encrypted shrink over CIFS can outlast systemd's default 90s
+    # device timeout.
+    systemd.units.${mapperDeviceUnit} = lib.mkIf enc {
+      overrideStrategy = "asDropin";
+      text = ''
+        [Unit]
+        JobTimeoutSec=0
+      '';
     };
 
     # Static: only the share mount's `What=` depends on the operator's answer,
@@ -497,7 +702,7 @@ in
     systemd.mounts = [
       {
         description = "Backup filesystem image on the SMB share";
-        what = imageFile;
+        what = if enc then mapperDevice else imageFile;
         where = imageMountPoint;
         type = "btrfs";
         options = "compress=zstd,noatime";
@@ -505,6 +710,7 @@ in
           imageAutomountUnit
           "backup-smb-image.service"
         ];
+        bindsTo = lib.optional enc "backup-smb-image.service";
         after = [
           imageAutomountUnit
           "backup-smb-image.service"
