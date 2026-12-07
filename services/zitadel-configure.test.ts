@@ -269,6 +269,7 @@ const defaultLoginPolicy: DesiredState["policies"]["loginPolicy"] = {
   forceMfa: false,
   forceMfaLocalOnly: false,
   allowDomainDiscovery: true,
+  mfaInitSkipLifetime: null,
 };
 
 const currentLoginPolicy = {
@@ -284,7 +285,7 @@ Deno.test("leaves a converged login policy untouched when proto3 omits its false
 
 Deno.test("leaves a converged login policy untouched when every boolean is present", async () => {
   const requests = await recordLoginPolicyRequests(
-    { ...currentLoginPolicy, ...defaultLoginPolicy, forceMfa: true },
+    { ...currentLoginPolicy, allowRegister: false, allowExternalIdp: false, forceMfa: true, forceMfaLocalOnly: false },
     { ...defaultLoginPolicy, forceMfa: true },
   );
   deepStrictEqual(requests, [["GET", "/admin/v1/policies/login", undefined]]);
@@ -301,7 +302,11 @@ for (
     const requests = await recordLoginPolicyRequests(currentLoginPolicy, desired);
     deepStrictEqual(requests, [
       ["GET", "/admin/v1/policies/login", undefined],
-      ["PUT", "/admin/v1/policies/login", { ...undeclaredLoginPolicyUpdate, ...desired }],
+      ["PUT", "/admin/v1/policies/login", {
+        ...undeclaredLoginPolicyUpdate,
+        ...desired,
+        mfaInitSkipLifetime: undeclaredLoginPolicyFields.mfaInitSkipLifetime,
+      }],
     ]);
   });
 }
@@ -311,9 +316,62 @@ Deno.test("enables domain discovery that proto3 omits as false", async () => {
   const requests = await recordLoginPolicyRequests(withoutDomainDiscovery, defaultLoginPolicy);
   deepStrictEqual(requests, [
     ["GET", "/admin/v1/policies/login", undefined],
-    ["PUT", "/admin/v1/policies/login", { ...undeclaredLoginPolicyUpdate, ...defaultLoginPolicy }],
+    ["PUT", "/admin/v1/policies/login", {
+      ...undeclaredLoginPolicyUpdate,
+      ...defaultLoginPolicy,
+      mfaInitSkipLifetime: undeclaredLoginPolicyFields.mfaInitSkipLifetime,
+    }],
   ]);
 });
+
+Deno.test("turns off the optional MFA setup prompt in one update", async () => {
+  const requests = await recordLoginPolicyRequests(currentLoginPolicy, {
+    ...defaultLoginPolicy,
+    mfaInitSkipLifetime: "0s",
+  });
+  deepStrictEqual(requests, [
+    ["GET", "/admin/v1/policies/login", undefined],
+    ["PUT", "/admin/v1/policies/login", { ...undeclaredLoginPolicyUpdate, ...defaultLoginPolicy, mfaInitSkipLifetime: "0s" }],
+  ]);
+});
+
+{
+  const { mfaInitSkipLifetime: _, ...withoutMfaInitSkipLifetime } = currentLoginPolicy;
+
+  Deno.test("leaves a zero MFA setup skip lifetime omitted by proto3 untouched when none is declared", async () => {
+    const requests = await recordLoginPolicyRequests(withoutMfaInitSkipLifetime, defaultLoginPolicy);
+    deepStrictEqual(requests, [["GET", "/admin/v1/policies/login", undefined]]);
+  });
+
+  for (
+    const [form, current] of [
+      ["omitted by proto3", withoutMfaInitSkipLifetime],
+      ["sent as 0s", { ...currentLoginPolicy, mfaInitSkipLifetime: "0s" }],
+      ["sent with fractional seconds", { ...currentLoginPolicy, mfaInitSkipLifetime: "0.000s" }],
+    ] as const
+  ) {
+    Deno.test(`leaves a zero MFA setup skip lifetime ${form} untouched`, async () => {
+      const requests = await recordLoginPolicyRequests(current, { ...defaultLoginPolicy, mfaInitSkipLifetime: "0s" });
+      deepStrictEqual(requests, [["GET", "/admin/v1/policies/login", undefined]]);
+    });
+  }
+
+  for (
+    const [form, current] of [
+      ["omitted by proto3", withoutMfaInitSkipLifetime],
+      ["sent as 0s", { ...currentLoginPolicy, mfaInitSkipLifetime: "0s" }],
+    ] as const
+  ) {
+    Deno.test(`restores the MFA setup skip lifetime over a zero one ${form}`, async () => {
+      const desired = { ...defaultLoginPolicy, mfaInitSkipLifetime: "2592000s" } as const;
+      const requests = await recordLoginPolicyRequests(current, desired);
+      deepStrictEqual(requests, [
+        ["GET", "/admin/v1/policies/login", undefined],
+        ["PUT", "/admin/v1/policies/login", { ...undeclaredLoginPolicyUpdate, ...desired }],
+      ]);
+    });
+  }
+}
 
 const passwd = [
   "root:x:0:0:System administrator:/root:/run/current-system/sw/bin/bash",
@@ -968,6 +1026,7 @@ const externalOnlyLoginPolicy: OrgLoginPolicySpec = {
   forceMfa: false,
   forceMfaLocalOnly: true,
   allowDomainDiscovery: false,
+  mfaInitSkipLifetime: null,
 };
 
 Deno.test("creates a custom org login policy from the inherited one with its factors and providers", async () => {
@@ -991,6 +1050,7 @@ Deno.test("creates a custom org login policy from the inherited one with its fac
     ["POST", "/management/v1/policies/login", "org-a", {
       ...undeclaredLoginPolicyUpdate,
       ...externalOnlyLoginPolicy,
+      mfaInitSkipLifetime: undeclaredLoginPolicyFields.mfaInitSkipLifetime,
       secondFactors: ["SECOND_FACTOR_TYPE_OTP"],
       multiFactors: ["MULTI_FACTOR_TYPE_U2F_WITH_VERIFICATION"],
       idps: [
@@ -1025,7 +1085,11 @@ Deno.test("links a new provider before turning off password login and unlinks on
     ["GET", "/management/v1/policies/login", "org-a", undefined],
     ["POST", "/management/v1/policies/login/idps/_search", "org-a", {}],
     ["POST", "/management/v1/policies/login/idps", "org-a", { idpId: "idp-google", ownerType: "IDP_OWNER_TYPE_ORG" }],
-    ["PUT", "/management/v1/policies/login", "org-a", { ...undeclaredLoginPolicyUpdate, ...externalOnlyLoginPolicy }],
+    ["PUT", "/management/v1/policies/login", "org-a", {
+      ...undeclaredLoginPolicyUpdate,
+      ...externalOnlyLoginPolicy,
+      mfaInitSkipLifetime: undeclaredLoginPolicyFields.mfaInitSkipLifetime,
+    }],
     ["POST", "/management/v1/idps/templates/_search", "org-a", orgProviderSearch],
     ["DELETE", "/management/v1/policies/login/idps/idp-old", "org-a", undefined],
   ]);
@@ -1050,6 +1114,7 @@ Deno.test("leaves a converged custom org login policy untouched when proto3 omit
         forceMfa: false,
         forceMfaLocalOnly: false,
         allowDomainDiscovery: false,
+        mfaInitSkipLifetime: null,
       }, ["idp-google"]),
   );
   deepStrictEqual(requests, [
@@ -1057,3 +1122,123 @@ Deno.test("leaves a converged custom org login policy untouched when proto3 omit
     ["POST", "/management/v1/policies/login/idps/_search", "org-a", {}],
   ]);
 });
+
+const inheritedLoginPolicyResponses = {
+  "POST /management/v1/policies/login/second_factors/_search": { result: [] },
+  "POST /management/v1/policies/login/auth_factors/_search": { result: [] },
+};
+
+function customOrgLoginPolicyCreation(mfaInitSkipLifetime: string | undefined): ZitadelRequest[] {
+  const { mfaInitSkipLifetime: _, ...declaredFields } = { ...undeclaredLoginPolicyUpdate, ...externalOnlyLoginPolicy };
+  return [
+    ["GET", "/management/v1/policies/login", "org-a", undefined],
+    ["POST", "/management/v1/policies/login/second_factors/_search", "org-a", {}],
+    ["POST", "/management/v1/policies/login/auth_factors/_search", "org-a", {}],
+    ["POST", "/management/v1/policies/login", "org-a", {
+      ...declaredFields,
+      ...(mfaInitSkipLifetime === undefined ? {} : { mfaInitSkipLifetime }),
+      secondFactors: [],
+      multiFactors: [],
+      idps: [{ idpId: "idp-google", ownerType: "IDP_OWNER_TYPE_ORG" }],
+    }],
+  ];
+}
+
+for (
+  const [change, inheritedMfaInitSkipLifetime, desired, created] of [
+    ["keeps the inherited MFA setup skip lifetime", "2592000s", null, "2592000s"],
+    ["overrides the inherited MFA setup skip lifetime", "2592000s", "86400s", "86400s"],
+    ["turns off the MFA setup prompt inherited as zero", undefined, "0s", undefined],
+    ["turns off the inherited MFA setup prompt", "2592000s", "0s", "0s"],
+  ] as const
+) {
+  Deno.test(`creates a custom org login policy that ${change}`, async () => {
+    const requests = await recordZitadelRequests(
+      {
+        ...inheritedLoginPolicyResponses,
+        "GET /management/v1/policies/login": {
+          policy: { ...undeclaredLoginPolicyFields, mfaInitSkipLifetime: inheritedMfaInitSkipLifetime, isDefault: true },
+        },
+      },
+      {},
+      (client) =>
+        convergeOrgLoginPolicy(client, "org-a", { ...externalOnlyLoginPolicy, mfaInitSkipLifetime: desired }, [
+          "idp-google",
+        ]),
+    );
+    deepStrictEqual(requests, customOrgLoginPolicyCreation(created));
+  });
+}
+
+const linkedGoogleProvider = {
+  "POST /management/v1/policies/login/idps/_search": {
+    result: [{ idpId: "idp-google", idpName: "Google", idpType: "IDP_TYPE_OIDC" }],
+  },
+};
+
+const customOrgLoginPolicyFields = {
+  ...undeclaredLoginPolicyFields,
+  allowUsernamePassword: false,
+  allowExternalIdp: true,
+  forceMfaLocalOnly: true,
+};
+
+for (
+  const [change, currentMfaInitSkipLifetime, desired] of [
+    ["no declared MFA setup skip lifetime", "2592000s", null],
+    ["a declared zero MFA setup skip lifetime that proto3 omits", undefined, "0s"],
+    ["a declared MFA setup skip lifetime that matches", "86400s", "86400s"],
+  ] as const
+) {
+  Deno.test(`leaves a custom org login policy untouched with ${change}`, async () => {
+    const requests = await recordZitadelRequests(
+      {
+        ...linkedGoogleProvider,
+        "GET /management/v1/policies/login": {
+          policy: { ...customOrgLoginPolicyFields, mfaInitSkipLifetime: currentMfaInitSkipLifetime },
+        },
+      },
+      {},
+      (client) =>
+        convergeOrgLoginPolicy(client, "org-a", { ...externalOnlyLoginPolicy, mfaInitSkipLifetime: desired }, [
+          "idp-google",
+        ]),
+    );
+    deepStrictEqual(requests, [
+      ["GET", "/management/v1/policies/login", "org-a", undefined],
+      ["POST", "/management/v1/policies/login/idps/_search", "org-a", {}],
+    ]);
+  });
+}
+
+for (
+  const [change, currentMfaInitSkipLifetime, desired] of [
+    ["turns off the MFA setup prompt", "2592000s", "0s"],
+    ["restores the MFA setup skip lifetime over a zero one that proto3 omits", undefined, "86400s"],
+  ] as const
+) {
+  Deno.test(`updates a custom org login policy that ${change}`, async () => {
+    const requests = await recordZitadelRequests(
+      {
+        ...linkedGoogleProvider,
+        "GET /management/v1/policies/login": {
+          policy: { ...customOrgLoginPolicyFields, mfaInitSkipLifetime: currentMfaInitSkipLifetime },
+        },
+      },
+      {},
+      (client) =>
+        convergeOrgLoginPolicy(client, "org-a", { ...externalOnlyLoginPolicy, mfaInitSkipLifetime: desired }, [
+          "idp-google",
+        ]),
+    );
+    deepStrictEqual(requests, [
+      ["GET", "/management/v1/policies/login", "org-a", undefined],
+      ["POST", "/management/v1/policies/login/idps/_search", "org-a", {}],
+      ["PUT", "/management/v1/policies/login", "org-a", {
+        ...undeclaredLoginPolicyUpdate,
+        ...externalOnlyLoginPolicy,
+        mfaInitSkipLifetime: desired,
+      }],
+    ]);
+  });
+}

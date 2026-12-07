@@ -106,6 +106,7 @@ export interface OrgLoginPolicySpec {
   forceMfa: boolean;
   forceMfaLocalOnly: boolean;
   allowDomainDiscovery: boolean;
+  mfaInitSkipLifetime: ProtoDuration | null;
 }
 
 interface OrgSettings {
@@ -133,6 +134,7 @@ export interface DesiredState {
       forceMfa: boolean;
       forceMfaLocalOnly: boolean;
       allowDomainDiscovery: boolean;
+      mfaInitSkipLifetime: ProtoDuration | null;
     };
     disallowPublicOrgRegistration: boolean;
     enableImpersonation: boolean;
@@ -284,6 +286,21 @@ function buildLoginPolicyUpdate(
     disableLoginWithPhone: current.disableLoginWithPhone ?? false,
     ...overrides,
   };
+}
+
+// Proto3 JSON leaves out a zero duration, so a missing duration is zero
+// seconds.
+function readProtoDurationSeconds(duration: ProtoDuration | undefined): number {
+  return duration === undefined ? 0 : Number(duration.slice(0, -1));
+}
+
+function buildDeclaredLoginPolicyUpdate(
+  current: LoginPolicyResponse,
+  { mfaInitSkipLifetime, ...switches }: DesiredState["policies"]["loginPolicy"] | OrgLoginPolicySpec,
+): UpdateLoginPolicyRequest {
+  const keepsMfaInitSkipLifetime = mfaInitSkipLifetime === null ||
+    readProtoDurationSeconds(mfaInitSkipLifetime) === readProtoDurationSeconds(current.mfaInitSkipLifetime);
+  return buildLoginPolicyUpdate(current, keepsMfaInitSkipLifetime ? switches : { ...switches, mfaInitSkipLifetime });
 }
 
 enum IdpOwnerType {
@@ -1385,7 +1402,7 @@ export async function convergeLoginPolicy(
   desired: DesiredState["policies"]["loginPolicy"],
 ): Promise<void> {
   const current = await client.getLoginPolicy();
-  const update = buildLoginPolicyUpdate(current, desired);
+  const update = buildDeclaredLoginPolicyUpdate(current, desired);
   if (isDeepStrictEqual(update, buildLoginPolicyUpdate(current, {}))) {
     console.log("Login policy already converged");
     return;
@@ -2296,7 +2313,7 @@ export async function convergeOrgLoginPolicy(
     const multiFactors = await client.listOrgLoginPolicyMultiFactors(orgId);
     console.log(`Adding custom login policy to org ${orgId}: ${JSON.stringify(desired)}`);
     await client.addCustomOrgLoginPolicy(orgId, {
-      ...buildLoginPolicyUpdate(current.policy, desired),
+      ...buildDeclaredLoginPolicyUpdate(current.policy, desired),
       secondFactors,
       multiFactors,
       idps: desiredIdpIds.map((idpId) => ({ idpId, ownerType: IdpOwnerType.Org })),
@@ -2313,7 +2330,7 @@ export async function convergeOrgLoginPolicy(
     await client.addIdpToOrgLoginPolicy(orgId, idpId);
   }
 
-  const update = buildLoginPolicyUpdate(current.policy, desired);
+  const update = buildDeclaredLoginPolicyUpdate(current.policy, desired);
   if (isDeepStrictEqual(update, buildLoginPolicyUpdate(current.policy, {}))) {
     console.log(`Login policy of org ${orgId} already converged`);
   } else {

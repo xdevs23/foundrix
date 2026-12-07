@@ -235,6 +235,16 @@ let
         login policy.
       '';
     };
+    mfaInitSkipLifetimeHours = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = defaults.mfaInitSkipLifetimeHours;
+      description = ''
+        How long (in hours) a skipped second-factor setup lasts before Zitadel
+        prompts again. Setting `0` disables the optional setup prompt completely
+        so Zitadel shows it only where the login policy requires a second factor.
+        `null` leaves the existing value in Zitadel unchanged.
+      '';
+    };
   };
 
   orgLoginSwitchOptions = lib.mapAttrs (
@@ -631,6 +641,8 @@ let
       inherit (entry) name;
     };
 
+  serializeMfaInitSkipLifetime = hours: if hours == null then null else "${toString (hours * 3600)}s";
+
   serializeOrgLoginPolicy =
     org:
     let
@@ -640,7 +652,12 @@ let
         else
           {
             allowUsernamePassword = true;
-            inherit (cfg.policies.loginPolicy) allowRegister forceMfa allowDomainDiscovery;
+            inherit (cfg.policies.loginPolicy)
+              allowRegister
+              forceMfa
+              allowDomainDiscovery
+              mfaInitSkipLifetimeHours
+              ;
           };
       orgMfa = forceMfaFlags lp.forceMfa;
     in
@@ -651,6 +668,7 @@ let
         inherit (lp) allowUsernamePassword allowRegister allowDomainDiscovery;
         allowExternalIdp = (org.identityProviders != { }) || cfg.policies.loginPolicy.allowExternalIdp;
         inherit (orgMfa) forceMfa forceMfaLocalOnly;
+        mfaInitSkipLifetime = serializeMfaInitSkipLifetime lp.mfaInitSkipLifetimeHours;
       };
 
   serializePasswordComplexity = pc: {
@@ -1063,6 +1081,7 @@ let
       loginPolicy = {
         inherit (cfg.policies.loginPolicy) allowRegister allowExternalIdp allowDomainDiscovery;
         inherit (mfaFlags) forceMfa forceMfaLocalOnly;
+        mfaInitSkipLifetime = serializeMfaInitSkipLifetime cfg.policies.loginPolicy.mfaInitSkipLifetimeHours;
       };
       inherit (cfg.policies) disallowPublicOrgRegistration enableImpersonation;
     };
@@ -1299,6 +1318,7 @@ in
         allowRegister = false;
         forceMfa = "off";
         allowDomainDiscovery = true;
+        mfaInitSkipLifetimeHours = null;
       };
       disallowPublicOrgRegistration = lib.mkOption {
         type = lib.types.bool;
@@ -1568,6 +1588,9 @@ in
             DefaultInstance.LoginPolicy.ForceMFA = mfaFlags.forceMfa;
             DefaultInstance.LoginPolicy.ForceMFALocalOnly = mfaFlags.forceMfaLocalOnly;
             DefaultInstance.LoginPolicy.AllowDomainDiscovery = cfg.policies.loginPolicy.allowDomainDiscovery;
+            DefaultInstance.LoginPolicy.MfaInitSkipLifetime = lib.mkIf (
+              cfg.policies.loginPolicy.mfaInitSkipLifetimeHours != null
+            ) "${toString cfg.policies.loginPolicy.mfaInitSkipLifetimeHours}h";
             Database.postgres = {
               Host = "/run/postgresql";
               Port = 5432;
