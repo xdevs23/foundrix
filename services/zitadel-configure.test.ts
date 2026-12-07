@@ -1,5 +1,6 @@
 import { deepStrictEqual, rejects } from "node:assert/strict";
 import {
+  convergeLoginPolicy,
   convergeOrgBranding,
   convergeOrgPasswordComplexity,
   convergeSamlApps,
@@ -202,5 +203,106 @@ Deno.test("converges the settings of each org in that org instead of the admin o
     ["PUT", "/management/v1/policies/label", "org-b"],
     ["POST", "/assets/v1/org/policy/label/logo", "org-b"],
     ["POST", "/management/v1/policies/label/_activate", "org-b"],
+  ]);
+});
+
+type LoginPolicyRequest = [method: string, path: string, body: unknown];
+
+async function recordLoginPolicyRequests(
+  currentPolicy: Record<string, unknown>,
+  desired: DesiredState["policies"]["loginPolicy"],
+): Promise<LoginPolicyRequest[]> {
+  const requests: LoginPolicyRequest[] = [];
+  const { fetch } = globalThis;
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const body = request.method === "GET" ? undefined : await request.json();
+    requests.push([request.method, new URL(request.url).pathname, body]);
+    return Response.json(request.method === "GET" ? { policy: currentPolicy } : {});
+  };
+  try {
+    await convergeLoginPolicy(new ZitadelClient("http://zitadel", "token"), desired);
+  } finally {
+    globalThis.fetch = fetch;
+  }
+  return requests;
+}
+
+const responseOnlyLoginPolicyFields = {
+  details: { sequence: "42", resourceOwner: "instance" },
+  isDefault: true,
+  secondFactors: ["SECOND_FACTOR_TYPE_OTP"],
+  multiFactors: ["MULTI_FACTOR_TYPE_U2F_WITH_VERIFICATION"],
+  idps: [{ idpId: "idp-1", idpName: "Upstream", idpType: "IDP_TYPE_OIDC" }],
+};
+
+const undeclaredLoginPolicyFields = {
+  allowUsernamePassword: true,
+  passwordlessType: "PASSWORDLESS_TYPE_ALLOWED",
+  hidePasswordReset: true,
+  defaultRedirectUri: "https://app.example.com",
+  passwordCheckLifetime: "864000s",
+  externalLoginCheckLifetime: "864000s",
+  mfaInitSkipLifetime: "2592000s",
+  secondFactorCheckLifetime: "64800s",
+  multiFactorCheckLifetime: "43200s",
+};
+
+const undeclaredLoginPolicyUpdate = {
+  ...undeclaredLoginPolicyFields,
+  ignoreUnknownUsernames: false,
+  disableLoginWithEmail: false,
+  disableLoginWithPhone: false,
+};
+
+const defaultLoginPolicy: DesiredState["policies"]["loginPolicy"] = {
+  allowRegister: false,
+  allowExternalIdp: false,
+  forceMfa: false,
+  forceMfaLocalOnly: false,
+  allowDomainDiscovery: true,
+};
+
+const currentLoginPolicy = {
+  ...responseOnlyLoginPolicyFields,
+  ...undeclaredLoginPolicyFields,
+  allowDomainDiscovery: true,
+};
+
+Deno.test("leaves a converged login policy untouched when proto3 omits its false booleans", async () => {
+  const requests = await recordLoginPolicyRequests(currentLoginPolicy, defaultLoginPolicy);
+  deepStrictEqual(requests, [["GET", "/admin/v1/policies/login", undefined]]);
+});
+
+Deno.test("leaves a converged login policy untouched when every boolean is present", async () => {
+  const requests = await recordLoginPolicyRequests(
+    { ...currentLoginPolicy, ...defaultLoginPolicy, forceMfa: true },
+    { ...defaultLoginPolicy, forceMfa: true },
+  );
+  deepStrictEqual(requests, [["GET", "/admin/v1/policies/login", undefined]]);
+});
+
+for (
+  const [change, desired] of [
+    ["forces MFA on every login", { ...defaultLoginPolicy, forceMfa: true }],
+    ["forces MFA on local logins only", { ...defaultLoginPolicy, forceMfaLocalOnly: true }],
+    ["disables domain discovery", { ...defaultLoginPolicy, allowDomainDiscovery: false }],
+  ] as const
+) {
+  Deno.test(`${change} in one update that keeps the undeclared fields`, async () => {
+    const requests = await recordLoginPolicyRequests(currentLoginPolicy, desired);
+    deepStrictEqual(requests, [
+      ["GET", "/admin/v1/policies/login", undefined],
+      ["PUT", "/admin/v1/policies/login", { ...undeclaredLoginPolicyUpdate, ...desired }],
+    ]);
+  });
+}
+
+Deno.test("enables domain discovery that proto3 omits as false", async () => {
+  const { allowDomainDiscovery: _, ...withoutDomainDiscovery } = currentLoginPolicy;
+  const requests = await recordLoginPolicyRequests(withoutDomainDiscovery, defaultLoginPolicy);
+  deepStrictEqual(requests, [
+    ["GET", "/admin/v1/policies/login", undefined],
+    ["PUT", "/admin/v1/policies/login", { ...undeclaredLoginPolicyUpdate, ...defaultLoginPolicy }],
   ]);
 });

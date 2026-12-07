@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 interface PasswordComplexityPolicy {
   minLength: number;
   hasUppercase: boolean;
@@ -70,6 +72,9 @@ export interface DesiredState {
     loginPolicy: {
       allowRegister: boolean;
       allowExternalIdp: boolean;
+      forceMfa: boolean;
+      forceMfaLocalOnly: boolean;
+      allowDomainDiscovery: boolean;
     };
     disallowPublicOrgRegistration: boolean;
     enableImpersonation: boolean;
@@ -137,6 +142,81 @@ interface ZitadelUser {
     email?: {
       email: string;
     };
+  };
+}
+
+enum PasswordlessType {
+  NotAllowed = "PASSWORDLESS_TYPE_NOT_ALLOWED",
+  Allowed = "PASSWORDLESS_TYPE_ALLOWED",
+}
+
+type ProtoDuration = `${number}s`;
+
+// Proto3 JSON leaves out every field at its default value, so a false
+// boolean arrives as a missing field.
+interface LoginPolicyResponse {
+  allowUsernamePassword?: boolean;
+  allowRegister?: boolean;
+  allowExternalIdp?: boolean;
+  forceMfa?: boolean;
+  forceMfaLocalOnly?: boolean;
+  passwordlessType?: PasswordlessType;
+  hidePasswordReset?: boolean;
+  ignoreUnknownUsernames?: boolean;
+  defaultRedirectUri?: string;
+  passwordCheckLifetime?: ProtoDuration;
+  externalLoginCheckLifetime?: ProtoDuration;
+  mfaInitSkipLifetime?: ProtoDuration;
+  secondFactorCheckLifetime?: ProtoDuration;
+  multiFactorCheckLifetime?: ProtoDuration;
+  allowDomainDiscovery?: boolean;
+  disableLoginWithEmail?: boolean;
+  disableLoginWithPhone?: boolean;
+}
+
+interface UpdateLoginPolicyRequest {
+  allowUsernamePassword: boolean;
+  allowRegister: boolean;
+  allowExternalIdp: boolean;
+  forceMfa: boolean;
+  forceMfaLocalOnly: boolean;
+  passwordlessType?: PasswordlessType;
+  hidePasswordReset: boolean;
+  ignoreUnknownUsernames: boolean;
+  defaultRedirectUri?: string;
+  passwordCheckLifetime?: ProtoDuration;
+  externalLoginCheckLifetime?: ProtoDuration;
+  mfaInitSkipLifetime?: ProtoDuration;
+  secondFactorCheckLifetime?: ProtoDuration;
+  multiFactorCheckLifetime?: ProtoDuration;
+  allowDomainDiscovery: boolean;
+  disableLoginWithEmail: boolean;
+  disableLoginWithPhone: boolean;
+}
+
+function buildLoginPolicyUpdate(
+  current: LoginPolicyResponse,
+  overrides: Partial<UpdateLoginPolicyRequest>,
+): UpdateLoginPolicyRequest {
+  return {
+    allowUsernamePassword: current.allowUsernamePassword ?? false,
+    allowRegister: current.allowRegister ?? false,
+    allowExternalIdp: current.allowExternalIdp ?? false,
+    forceMfa: current.forceMfa ?? false,
+    forceMfaLocalOnly: current.forceMfaLocalOnly ?? false,
+    passwordlessType: current.passwordlessType,
+    hidePasswordReset: current.hidePasswordReset ?? false,
+    ignoreUnknownUsernames: current.ignoreUnknownUsernames ?? false,
+    defaultRedirectUri: current.defaultRedirectUri,
+    passwordCheckLifetime: current.passwordCheckLifetime,
+    externalLoginCheckLifetime: current.externalLoginCheckLifetime,
+    mfaInitSkipLifetime: current.mfaInitSkipLifetime,
+    secondFactorCheckLifetime: current.secondFactorCheckLifetime,
+    multiFactorCheckLifetime: current.multiFactorCheckLifetime,
+    allowDomainDiscovery: current.allowDomainDiscovery ?? false,
+    disableLoginWithEmail: current.disableLoginWithEmail ?? false,
+    disableLoginWithPhone: current.disableLoginWithPhone ?? false,
+    ...overrides,
   };
 }
 
@@ -314,14 +394,14 @@ export class ZitadelClient {
     await this.request("PUT", `/admin/v1/members/${userId}`, { roles });
   }
 
-  async getLoginPolicy(): Promise<Record<string, unknown>> {
+  async getLoginPolicy(): Promise<LoginPolicyResponse> {
     const resp = (await this.request("GET", "/admin/v1/policies/login")) as {
-      policy: Record<string, unknown>;
+      policy: LoginPolicyResponse;
     };
     return resp.policy;
   }
 
-  async updateLoginPolicy(policy: Record<string, unknown>): Promise<void> {
+  async updateLoginPolicy(policy: UpdateLoginPolicyRequest): Promise<void> {
     await this.request("PUT", "/admin/v1/policies/login", policy);
   }
 
@@ -969,26 +1049,19 @@ async function convergeAdminIamRoles(
   await client.updateIamMember(admin.id, merged);
 }
 
-async function convergeLoginPolicy(
+export async function convergeLoginPolicy(
   client: ZitadelClient,
   desired: DesiredState["policies"]["loginPolicy"],
 ): Promise<void> {
   const current = await client.getLoginPolicy();
-
-  const registerMatch = (current.allowRegister ?? false) === desired.allowRegister;
-  const externalMatch = (current.allowExternalIdp ?? false) === desired.allowExternalIdp;
-  if (registerMatch && externalMatch) {
+  const update = buildLoginPolicyUpdate(current, desired);
+  if (isDeepStrictEqual(update, buildLoginPolicyUpdate(current, {}))) {
     console.log("Login policy already converged");
     return;
   }
 
-  const { details: _, isDefault: __, ...settings } = current;
-  console.log(`Setting allowRegister: ${desired.allowRegister}, allowExternalIdp: ${desired.allowExternalIdp}`);
-  await client.updateLoginPolicy({
-    ...settings,
-    allowRegister: desired.allowRegister,
-    allowExternalIdp: desired.allowExternalIdp,
-  });
+  console.log(`Setting login policy: ${JSON.stringify(desired)}`);
+  await client.updateLoginPolicy(update);
 }
 
 async function convergeUserEmails(

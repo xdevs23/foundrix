@@ -148,6 +148,26 @@ let
     }
     .${mode};
 
+  forceMfaFlags =
+    mode:
+    {
+      off = {
+        forceMfa = false;
+        forceMfaLocalOnly = false;
+      };
+      local = {
+        forceMfa = false;
+        forceMfaLocalOnly = true;
+      };
+      all = {
+        forceMfa = true;
+        forceMfaLocalOnly = false;
+      };
+    }
+    .${mode};
+
+  mfaFlags = forceMfaFlags cfg.policies.loginPolicy.forceMfa;
+
   secretGeneratorType = lib.types.submodule {
     options = {
       expirationMinutes = lib.mkOption {
@@ -455,7 +475,7 @@ let
     username: _: config.foundrix.services.secrets."zitadel-user-${username}-password".service
   ) cfg.users;
 
-  desiredState = builtins.toJSON {
+  desiredState = {
     apiUrl = "http://${cfg.webDomain}:${toString cfg.port}";
     inherit patPath;
     adminOrg = cfg.adminOrg;
@@ -517,7 +537,8 @@ let
         inherit (cfg.policies.domainPolicy) userLoginMustBeDomain validateOrgDomains;
       };
       loginPolicy = {
-        inherit (cfg.policies.loginPolicy) allowRegister allowExternalIdp;
+        inherit (cfg.policies.loginPolicy) allowRegister allowExternalIdp allowDomainDiscovery;
+        inherit (mfaFlags) forceMfa forceMfaLocalOnly;
       };
       inherit (cfg.policies) disallowPublicOrgRegistration enableImpersonation;
     };
@@ -550,6 +571,8 @@ let
         ;
     }) cfg.actions;
   };
+
+  desiredStateFile = (pkgs.formats.json { }).generate "zitadel-desired-state.json" desiredState;
 
   configureScript = ./zitadel-configure.ts;
 in
@@ -737,6 +760,32 @@ in
           type = lib.types.bool;
           default = false;
           description = "Allow login with external identity providers";
+        };
+        forceMfa = lib.mkOption {
+          type = lib.types.enum [
+            "off"
+            "local"
+            "all"
+          ];
+          default = "off";
+          description = ''
+            Which logins require a second factor.
+
+            - `"off"`: do not require a second factor (Zitadel default).
+            - `"local"`: require a second factor only on logins Zitadel checks
+              itself (such as password), letting external identity providers
+              handle their own MFA.
+            - `"all"`: require a second factor on every login.
+          '';
+        };
+        allowDomainDiscovery = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Match the `@domain` suffix of an unknown login name against
+            verified organization domains and route to that organization's
+            login policy (Zitadel default: true).
+          '';
         };
       };
       disallowPublicOrgRegistration = lib.mkOption {
@@ -946,6 +995,9 @@ in
           cfg.policies.domainPolicy.userLoginMustBeDomain;
         DefaultInstance.LoginPolicy.AllowRegister = cfg.policies.loginPolicy.allowRegister;
         DefaultInstance.LoginPolicy.AllowExternalIdp = cfg.policies.loginPolicy.allowExternalIdp;
+        DefaultInstance.LoginPolicy.ForceMFA = mfaFlags.forceMfa;
+        DefaultInstance.LoginPolicy.ForceMFALocalOnly = mfaFlags.forceMfaLocalOnly;
+        DefaultInstance.LoginPolicy.AllowDomainDiscovery = cfg.policies.loginPolicy.allowDomainDiscovery;
         Database.postgres = {
           Host = "/run/postgresql";
           Port = 5432;
@@ -1019,8 +1071,6 @@ in
               }}
           }))
 
-          Path("/run/zitadel/desired-state.json").write_text(${builtins.toJSON desiredState})
-
           cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "")
           admin_password = Path(f"{cred_dir}/admin-password").read_text()
           Path("/run/zitadel/admin-password.yaml").write_text(json.dumps({
@@ -1072,7 +1122,7 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         TimeoutStartSec = "infinity";
-        ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net --allow-write=/run/zitadel,/var/credentials ${configureScript} configure /run/zitadel/desired-state.json";
+        ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net --allow-write=/run/zitadel,/var/credentials ${configureScript} configure ${desiredStateFile}";
       };
     };
 
@@ -1092,7 +1142,7 @@ in
         RemainAfterExit = true;
         Restart = "on-failure";
         RestartSec = "10s";
-        ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net ${configureScript} saml-apps /run/zitadel/desired-state.json";
+        ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net ${configureScript} saml-apps ${desiredStateFile}";
       };
     };
 
