@@ -170,6 +170,9 @@ let
         exit 1
       fi
 
+      staging_image="${imageFile}.tmp"
+      rm -f "$staging_image"
+
       free_bytes=$(df --output=avail --block-size=1 "${shareMountPoint}" | tail -1)
 
       if [ ! -f "${imageFile}" ]; then
@@ -178,10 +181,12 @@ let
           exit 1
         fi
         echo "Creating a ${cfg.image.size} filesystem image at ${imageFile}"
+        trap 'rm -f "$staging_image"' EXIT
         # Sparse: the file reads as its full size but occupies only what has
         # been written, which is what matters on a share billed by usage.
-        truncate -s "$target_bytes" "${imageFile}"
-        mkfs.btrfs -L backup-smb "${imageFile}"
+        truncate -s "$target_bytes" "$staging_image"
+        mkfs.btrfs -L backup-smb "$staging_image"
+        mv "$staging_image" "${imageFile}"
         exit 0
       fi
 
