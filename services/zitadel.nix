@@ -1066,6 +1066,7 @@ in
       # account being created.
       requires = [ "zitadel-ready.service" ] ++ userPasswordServices;
       after = [ "zitadel-ready.service" ] ++ userPasswordServices;
+      wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {
         Type = "oneshot";
@@ -1111,11 +1112,6 @@ in
           "master-key:${config.foundrix.services.secrets.zitadel-master-key.path}"
         ];
       };
-    };
-
-    systemd.services.caddy = lib.mkIf cfg.caddy.enable {
-      requires = [ cfg.configureService ];
-      after = [ cfg.configureService ];
     };
 
     services.caddy.virtualHosts.${cfg.webDomain} = lib.mkIf cfg.caddy.enable {
