@@ -90,10 +90,10 @@ in
       type = lib.types.package;
       default = pkgs.dockerTools.pullImage {
         imageName = "linagora/tmail-web";
-        imageDigest = "sha256:dfad4f2016e6591204ebe08ec8d18911449c23b7243fe4b71f96d1c1facd3a3f";
-        hash = "sha256-GauPE9+FJSAq0vKAl6k+VrY6mIkqyJYxZWFecJQK5qI=";
+        imageDigest = "sha256:d6641998348c748bf0a97fb234c41e4abc02fe9311ecd3a9f34b2c700bd9b1de";
+        hash = "sha256-WrFwi9aePNM2vuMTc7PFrPaoXBWlVWK4xWekwg/+wNk=";
         finalImageName = "linagora/tmail-web";
-        finalImageTag = "v0.41.0";
+        finalImageTag = "v0.43.0";
       };
       description = "TMail Web Docker image (from dockerTools.pullImage)";
     };
