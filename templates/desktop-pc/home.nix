@@ -94,7 +94,7 @@
       ddrescue
       hdparm
       gnome-boxes
-      libreoffice-fresh
+      libreoffice
       audacity
     ];
     xdg = {
