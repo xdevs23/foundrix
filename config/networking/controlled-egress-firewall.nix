@@ -10,9 +10,13 @@ let
   dnsCfg = config.foundrix.services.nftables-dns;
   hasDns = dnsCfg.enable;
   iface = cfg.interfaceMatch;
+  tcpPorts = config.networking.firewall.allowedTCPPorts;
+  udpPorts = config.networking.firewall.allowedUDPPorts;
+
+  formatPortSet = ports: "{ ${lib.concatMapStringsSep ", " toString ports} }";
 
   wildcardConnections = lib.optionals hasDns (
-    builtins.filter (c: c.host == "*") dnsCfg.allowedConnections
+    builtins.filter (c: c.host == "*" && c.ports != [ ]) dnsCfg.allowedConnections
   );
 in
 {
@@ -57,12 +61,8 @@ in
         }
 
         chain input-allow {
-          tcp dport { ${
-            lib.concatMapStringsSep ", " toString config.networking.firewall.allowedTCPPorts
-          } } accept
-          udp dport { ${
-            lib.concatMapStringsSep ", " toString config.networking.firewall.allowedUDPPorts
-          } } accept
+          ${lib.optionalString (tcpPorts != [ ]) "tcp dport ${formatPortSet tcpPorts} accept"}
+          ${lib.optionalString (udpPorts != [ ]) "udp dport ${formatPortSet udpPorts} accept"}
         }
 
         chain output {
@@ -87,16 +87,12 @@ in
             ) dnsCfg.dnsServers
           )}
 
-          oifname ${iface} tcp sport { ${
-            lib.concatMapStringsSep ", " toString config.networking.firewall.allowedTCPPorts
-          } } ct state new accept
+          ${lib.optionalString (
+            tcpPorts != [ ]
+          ) "oifname ${iface} tcp sport ${formatPortSet tcpPorts} ct state new accept"}
 
           ${lib.concatMapStringsSep "\n          " (
-            conn:
-            let
-              ports = lib.concatMapStringsSep ", " toString conn.ports;
-            in
-            "oifname ${iface} ${conn.protocol} dport { ${ports} } accept"
+            conn: "oifname ${iface} ${conn.protocol} dport ${formatPortSet conn.ports} accept"
           ) wildcardConnections}
 
           ${cfg.extraOutputRules}
