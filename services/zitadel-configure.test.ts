@@ -1,5 +1,7 @@
 import { deepStrictEqual, rejects } from "node:assert/strict";
 import {
+  convergeOrgBranding,
+  convergeOrgPasswordComplexity,
   convergeSamlApps,
   type DesiredState,
   type ProjectSpec,
@@ -101,4 +103,104 @@ Deno.test("treats an update without changes as converged", async () => {
   } finally {
     globalThis.fetch = fetch;
   }
+});
+
+type OrgRequest = [method: string, path: string, orgId: string | null];
+
+async function recordOrgRequests(
+  orgIdsWithCustomPolicies: Set<string>,
+  converge: (client: ZitadelClient) => Promise<void>,
+): Promise<OrgRequest[]> {
+  const requests: OrgRequest[] = [];
+  const { fetch } = globalThis;
+  const { readFile } = Deno;
+  globalThis.fetch = (input, init) => {
+    const request = new Request(input, init);
+    const orgId = request.headers.get("x-zitadel-orgid");
+    requests.push([request.method, new URL(request.url).pathname, orgId]);
+    const isDefault = orgId === null || !orgIdsWithCustomPolicies.has(orgId);
+    return Promise.resolve(Response.json(request.method === "GET" ? { policy: { isDefault } } : {}));
+  };
+  Object.defineProperty(Deno, "readFile", { value: () => Promise.resolve(new Uint8Array([0])) });
+  try {
+    await converge(new ZitadelClient("http://zitadel", "token"));
+  } finally {
+    globalThis.fetch = fetch;
+    Object.defineProperty(Deno, "readFile", { value: readFile });
+  }
+  return requests;
+}
+
+const passwordComplexity: Parameters<typeof convergeOrgPasswordComplexity>[2] = {
+  minLength: 12,
+  hasUppercase: true,
+  hasLowercase: true,
+  hasNumber: true,
+  hasSymbol: false,
+};
+
+const branding: Parameters<typeof convergeOrgBranding>[2] = {
+  primaryColor: "#112233",
+  backgroundColor: "#ffffff",
+  warnColor: "#ff0000",
+  fontColor: "#000000",
+  primaryColorDark: "#334455",
+  backgroundColorDark: "#000000",
+  warnColorDark: "#ff4444",
+  fontColorDark: "#ffffff",
+  hideLoginNameSuffix: false,
+  disableWatermark: true,
+  themeMode: 0,
+  logoUrl: "/branding/logo.png",
+  logoUrlDark: null,
+  iconUrl: null,
+  iconUrlDark: null,
+  fontUrl: null,
+};
+
+Deno.test("applies org password complexity in the target org", async () => {
+  const requests = await recordOrgRequests(
+    new Set(),
+    (client) => convergeOrgPasswordComplexity(client, "org-a", passwordComplexity),
+  );
+  deepStrictEqual(requests, [
+    ["GET", "/management/v1/policies/password/complexity", "org-a"],
+    ["POST", "/management/v1/policies/password/complexity", "org-a"],
+  ]);
+});
+
+Deno.test("applies org branding and uploads its assets in the target org", async () => {
+  const requests = await recordOrgRequests(
+    new Set(["org-a"]),
+    (client) => convergeOrgBranding(client, "org-a", branding),
+  );
+  deepStrictEqual(requests, [
+    ["GET", "/management/v1/policies/label", "org-a"],
+    ["PUT", "/management/v1/policies/label", "org-a"],
+    ["POST", "/assets/v1/org/policy/label/logo", "org-a"],
+    ["POST", "/management/v1/policies/label/_activate", "org-a"],
+  ]);
+});
+
+Deno.test("converges the settings of each org in that org instead of the admin org", async () => {
+  const requests = await recordOrgRequests(new Set(["org-b"]), async (client) => {
+    for (const orgId of ["org-a", "org-b"]) {
+      await convergeOrgPasswordComplexity(client, orgId, passwordComplexity);
+      await convergeOrgBranding(client, orgId, branding);
+    }
+  });
+  deepStrictEqual(requests, [
+    ["GET", "/management/v1/policies/password/complexity", "org-a"],
+    ["POST", "/management/v1/policies/password/complexity", "org-a"],
+    ["GET", "/management/v1/policies/label", "org-a"],
+    ["POST", "/management/v1/policies/label", "org-a"],
+    ["POST", "/assets/v1/org/policy/label/logo", "org-a"],
+    ["POST", "/management/v1/policies/label/_activate", "org-a"],
+    ["GET", "/management/v1/policies/password/complexity", "org-b"],
+    ["PUT", "/management/v1/policies/password/complexity", "org-b"],
+    ["GET", "/management/v1/policies/label", "org-b"],
+    ["PUT", "/management/v1/policies/label", "org-b"],
+    ["POST", "/assets/v1/org/policy/label/logo", "org-b"],
+    ["POST", "/management/v1/policies/label/_activate", "org-b"],
+  ]);
 });

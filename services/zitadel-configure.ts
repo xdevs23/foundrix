@@ -146,22 +146,23 @@ export class ZitadelClient {
     private token: string,
   ) {}
 
+  private authHeaders(orgId?: string): Record<string, string> {
+    const headers: Record<string, string> = { Authorization: `Bearer ${this.token}` };
+    // Management-API calls operate on the token's org unless overridden;
+    // needed to configure a freshly created org.
+    if (orgId) headers["x-zitadel-orgid"] = orgId;
+    return headers;
+  }
+
   private async request(
     method: string,
     path: string,
     body?: unknown,
     orgId?: string,
   ): Promise<unknown> {
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.token}`,
-      "Content-Type": "application/json",
-    };
-    // Management-API calls operate on the token's org unless overridden;
-    // needed to configure a freshly created org.
-    if (orgId) headers["x-zitadel-orgid"] = orgId;
     const resp = await fetch(`${this.apiUrl}${path}`, {
       method,
-      headers,
+      headers: { ...this.authHeaders(orgId), "Content-Type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
     });
 
@@ -552,7 +553,7 @@ export class ZitadelClient {
     await this.request("POST", "/admin/v1/policies/label/_activate", {});
   }
 
-  async uploadAsset(path: string, filePath: string): Promise<void> {
+  async uploadAsset(path: string, filePath: string, orgId?: string): Promise<void> {
     const data = await Deno.readFile(filePath);
     const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
     const mimeTypes: Record<string, string> = {
@@ -575,9 +576,7 @@ export class ZitadelClient {
 
     const resp = await fetch(`${this.apiUrl}${path}`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-      },
+      headers: this.authHeaders(orgId),
       body: form,
     });
     if (!resp.ok) {
@@ -617,37 +616,41 @@ export class ZitadelClient {
 
   // Org-level settings (management API)
 
-  async getOrgPasswordComplexityPolicy(): Promise<{ policy: Record<string, unknown> }> {
-    const resp = (await this.request("GET", "/management/v1/policies/password/complexity")) as { policy: Record<string, unknown> };
+  async getOrgPasswordComplexityPolicy(orgId: string): Promise<{ policy: Record<string, unknown> }> {
+    const resp = (await this.request("GET", "/management/v1/policies/password/complexity", undefined, orgId)) as {
+      policy: Record<string, unknown>;
+    };
     return { policy: resp.policy };
   }
 
-  async addCustomPasswordComplexityPolicy(policy: PasswordComplexityPolicy): Promise<void> {
+  async addCustomPasswordComplexityPolicy(policy: PasswordComplexityPolicy, orgId: string): Promise<void> {
     await this.request("POST", "/management/v1/policies/password/complexity", {
       minLength: policy.minLength,
       hasUppercase: policy.hasUppercase,
       hasLowercase: policy.hasLowercase,
       hasNumber: policy.hasNumber,
       hasSymbol: policy.hasSymbol,
-    });
+    }, orgId);
   }
 
-  async updateCustomPasswordComplexityPolicy(policy: PasswordComplexityPolicy): Promise<void> {
+  async updateCustomPasswordComplexityPolicy(policy: PasswordComplexityPolicy, orgId: string): Promise<void> {
     await this.request("PUT", "/management/v1/policies/password/complexity", {
       minLength: policy.minLength,
       hasUppercase: policy.hasUppercase,
       hasLowercase: policy.hasLowercase,
       hasNumber: policy.hasNumber,
       hasSymbol: policy.hasSymbol,
-    });
+    }, orgId);
   }
 
-  async getOrgLabelPolicy(): Promise<{ policy: Record<string, unknown> }> {
-    const resp = (await this.request("GET", "/management/v1/policies/label")) as { policy: Record<string, unknown> };
+  async getOrgLabelPolicy(orgId: string): Promise<{ policy: Record<string, unknown> }> {
+    const resp = (await this.request("GET", "/management/v1/policies/label", undefined, orgId)) as {
+      policy: Record<string, unknown>;
+    };
     return { policy: resp.policy };
   }
 
-  async addCustomLabelPolicy(policy: LabelPolicy): Promise<void> {
+  async addCustomLabelPolicy(policy: LabelPolicy, orgId: string): Promise<void> {
     await this.request("POST", "/management/v1/policies/label", {
       primaryColor: policy.primaryColor,
       backgroundColor: policy.backgroundColor,
@@ -660,10 +663,10 @@ export class ZitadelClient {
       hideLoginNameSuffix: policy.hideLoginNameSuffix,
       disableWatermark: policy.disableWatermark,
       themeMode: policy.themeMode,
-    });
+    }, orgId);
   }
 
-  async updateCustomLabelPolicy(policy: LabelPolicy): Promise<void> {
+  async updateCustomLabelPolicy(policy: LabelPolicy, orgId: string): Promise<void> {
     await this.request("PUT", "/management/v1/policies/label", {
       primaryColor: policy.primaryColor,
       backgroundColor: policy.backgroundColor,
@@ -676,11 +679,11 @@ export class ZitadelClient {
       hideLoginNameSuffix: policy.hideLoginNameSuffix,
       disableWatermark: policy.disableWatermark,
       themeMode: policy.themeMode,
-    });
+    }, orgId);
   }
 
-  async activateCustomLabelPolicy(): Promise<void> {
-    await this.request("POST", "/management/v1/policies/label/_activate", {});
+  async activateCustomLabelPolicy(orgId: string): Promise<void> {
+    await this.request("POST", "/management/v1/policies/label/_activate", {}, orgId);
   }
 
   // Actions v1 API
@@ -1504,6 +1507,7 @@ async function uploadBrandingAssets(
   client: ZitadelClient,
   prefix: string,
   desired: LabelPolicy,
+  orgId?: string,
 ): Promise<void> {
   const assets: [string | null, string][] = [
     [desired.logoUrl, `${prefix}/policy/label/logo`],
@@ -1515,7 +1519,7 @@ async function uploadBrandingAssets(
   for (const [filePath, uploadPath] of assets) {
     if (filePath) {
       console.log(`Uploading asset: ${uploadPath} ← ${filePath}`);
-      await client.uploadAsset(uploadPath, filePath);
+      await client.uploadAsset(uploadPath, filePath, orgId);
     }
   }
 }
@@ -1584,34 +1588,36 @@ async function convergeInstanceSecretGenerators(
   }
 }
 
-async function convergeOrgPasswordComplexity(
+export async function convergeOrgPasswordComplexity(
   client: ZitadelClient,
+  orgId: string,
   desired: PasswordComplexityPolicy,
 ): Promise<void> {
-  const { policy } = await client.getOrgPasswordComplexityPolicy();
+  const { policy } = await client.getOrgPasswordComplexityPolicy(orgId);
   if (policy.isDefault) {
     console.log("Adding custom org password complexity policy");
-    await client.addCustomPasswordComplexityPolicy(desired);
+    await client.addCustomPasswordComplexityPolicy(desired, orgId);
   } else {
     console.log("Updating custom org password complexity policy");
-    await client.updateCustomPasswordComplexityPolicy(desired);
+    await client.updateCustomPasswordComplexityPolicy(desired, orgId);
   }
 }
 
-async function convergeOrgBranding(
+export async function convergeOrgBranding(
   client: ZitadelClient,
+  orgId: string,
   desired: LabelPolicy,
 ): Promise<void> {
-  const { policy } = await client.getOrgLabelPolicy();
+  const { policy } = await client.getOrgLabelPolicy(orgId);
   if (policy.isDefault) {
     console.log("Adding custom org branding");
-    await client.addCustomLabelPolicy(desired);
+    await client.addCustomLabelPolicy(desired, orgId);
   } else {
     console.log("Updating custom org branding");
-    await client.updateCustomLabelPolicy(desired);
+    await client.updateCustomLabelPolicy(desired, orgId);
   }
-  await uploadBrandingAssets(client, "/assets/v1/org", desired);
-  await client.activateCustomLabelPolicy();
+  await uploadBrandingAssets(client, "/assets/v1/org", desired, orgId);
+  await client.activateCustomLabelPolicy(orgId);
   console.log("Org branding activated");
 }
 
@@ -1677,12 +1683,14 @@ async function configure(client: ZitadelClient, spec: DesiredState): Promise<voi
 
   // Org-level settings
   if (spec.orgs) {
-    for (const [_orgName, orgSettings] of Object.entries(spec.orgs)) {
+    for (const [orgName, orgSettings] of Object.entries(spec.orgs)) {
+      const orgId = orgMap.get(orgName);
+      if (!orgId) throw new Error(`Org settings for ${orgName} match no organization in orgDomains`);
       if (orgSettings.passwordComplexity) {
-        await convergeOrgPasswordComplexity(client, orgSettings.passwordComplexity);
+        await convergeOrgPasswordComplexity(client, orgId, orgSettings.passwordComplexity);
       }
       if (orgSettings.branding) {
-        await convergeOrgBranding(client, orgSettings.branding);
+        await convergeOrgBranding(client, orgId, orgSettings.branding);
       }
     }
   }
