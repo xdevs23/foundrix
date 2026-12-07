@@ -241,7 +241,6 @@ let
           POSTGRES_PORT = pg.port;
           POSTGRES_PASSWORD = env "POSTGRES_PASSWORD";
           POSTGRES_DB = pg.db;
-          JWT_SECRET = env "JWT_SECRET";
           JWT_EXP = toString cfg.auth.jwtExpiry;
         };
         command = [
@@ -343,7 +342,6 @@ let
           PGRST_DB_SCHEMAS = lib.concatStringsSep "," cfg.rest.dbSchemas;
           PGRST_DB_ANON_ROLE = "anon";
           PGRST_JWT_SECRET = env "JWT_SECRET";
-          PGRST_APP_SETTINGS_JWT_SECRET = env "JWT_SECRET";
           PGRST_APP_SETTINGS_JWT_EXP = toString cfg.auth.jwtExpiry;
         };
       };
@@ -372,6 +370,7 @@ let
           DB_AFTER_CONNECT_QUERY = "SET search_path TO _realtime";
           DB_ENC_KEY = "supabaserealtime";
           API_JWT_SECRET = env "JWT_SECRET";
+          METRICS_JWT_SECRET = env "JWT_SECRET";
           SECRET_KEY_BASE = env "SECRET_KEY_BASE";
           ERL_AFLAGS = "-proto_dist inet_tcp";
           GEN_RPC_SOCKET_IP = "127.0.0.1";
@@ -678,15 +677,6 @@ let
 
       echo "=== Reloading PostgREST schema cache ==="
       ${lib.getExe' pkgs.postgresql "psql"} "$DB_URL" -c "NOTIFY pgrst, 'reload schema'"
-
-      echo "=== Syncing JWT_SECRET to database ==="
-      JWT_SECRET=$(< ${secretsPrefix}-jwt-secret)
-      PGPASS=$(< ${secretsPrefix}-postgres-password)
-      ${lib.getExe pkgs.docker} exec supabase-db \
-        env PGPASSWORD="$PGPASS" \
-        psql -U supabase_admin -d postgres \
-        -c "ALTER DATABASE postgres SET \"app.settings.jwt_secret\" TO '$JWT_SECRET';"
-      echo "JWT_SECRET synced"
 
       ${lib.optionalString seedEnabled ''
         echo "=== Checking seed files ==="
