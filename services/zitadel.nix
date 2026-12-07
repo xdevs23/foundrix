@@ -203,6 +203,346 @@ let
     };
   };
 
+  loginSwitchOptions = defaults: {
+    allowRegister = lib.mkOption {
+      type = lib.types.bool;
+      default = defaults.allowRegister;
+      description = "Allow self-registration of new users";
+    };
+    forceMfa = lib.mkOption {
+      type = lib.types.enum [
+        "off"
+        "local"
+        "all"
+      ];
+      default = defaults.forceMfa;
+      description = ''
+        Which logins require a second factor.
+
+        - `"off"`: do not require a second factor.
+        - `"local"`: require a second factor only on logins Zitadel checks
+          itself (such as password), letting external identity providers
+          handle their own MFA.
+        - `"all"`: require a second factor on every login.
+      '';
+    };
+    allowDomainDiscovery = lib.mkOption {
+      type = lib.types.bool;
+      default = defaults.allowDomainDiscovery;
+      description = ''
+        Match the `@domain` suffix of an unknown login name against
+        verified organization domains and route to that organization's
+        login policy.
+      '';
+    };
+  };
+
+  orgLoginSwitchOptions = lib.mapAttrs (
+    name: option:
+    option
+    // {
+      defaultText = lib.literalExpression "config.foundrix.services.zitadel.policies.loginPolicy.${name}";
+    }
+  ) (loginSwitchOptions cfg.policies.loginPolicy);
+
+  httpsUrlOption =
+    { description, example }:
+    lib.mkOption {
+      type = lib.types.strMatching "https://.+";
+      inherit description example;
+    };
+
+  scopesOption =
+    default:
+    lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      inherit default;
+      description = "Scopes requested from the identity provider.";
+    };
+
+  openIdConnectScopes = [
+    "openid"
+    "profile"
+    "email"
+  ];
+
+  gitHubScopes = [
+    "read:user"
+    "user:email"
+  ];
+
+  oauthEndpointOptions = examples: {
+    authorizationEndpoint = httpsUrlOption {
+      description = "Authorization endpoint URL.";
+      example = examples.authorizationEndpoint;
+    };
+    tokenEndpoint = httpsUrlOption {
+      description = "Token endpoint URL.";
+      example = examples.tokenEndpoint;
+    };
+    userEndpoint = httpsUrlOption {
+      description = "Endpoint URL returning the signed-in user.";
+      example = examples.userEndpoint;
+    };
+  };
+
+  oauthClientCredentials = [
+    {
+      field = "CLIENT_ID";
+      credentialSuffix = "client-id";
+      description = "OAuth2 / OIDC client ID";
+      sensitive = false;
+      jsonKey = "clientIdPath";
+    }
+    {
+      field = "CLIENT_SECRET";
+      credentialSuffix = "client-secret";
+      description = "OAuth2 / OIDC client secret";
+      sensitive = true;
+      jsonKey = "clientSecretPath";
+    }
+  ];
+
+  appleClientCredentials = [
+    {
+      field = "CLIENT_ID";
+      credentialSuffix = "client-id";
+      description = "App ID or Services ID";
+      sensitive = false;
+      jsonKey = "clientIdPath";
+    }
+    {
+      field = "PRIVATE_KEY_BASE64";
+      credentialSuffix = "private-key";
+      description = "Sign in with Apple private key file (.p8), base64-encoded on a single line";
+      sensitive = true;
+      jsonKey = "privateKeyPath";
+    }
+  ];
+
+  # Tenant selectors that admit accounts of any Microsoft tenant instead of
+  # one: https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols#endpoints
+  # (checked 2026-12-07).
+  multiTenantEntraIdSelectors = [
+    "common"
+    "organizations"
+    "consumers"
+  ];
+
+  identityProviderKinds = lib.mapAttrs (_: providerKind: { assertions = _: [ ]; } // providerKind) {
+    oidc = {
+      kind = "oidc";
+      description = "Generic OpenID Connect identity provider.";
+      options = {
+        issuer = httpsUrlOption {
+          description = "OpenID Connect issuer URL.";
+          example = "https://auth.example.com";
+        };
+        scopes = scopesOption openIdConnectScopes;
+      };
+      credentials = oauthClientCredentials;
+      egressHosts = [ ];
+      serialize = settings: { inherit (settings) issuer scopes; };
+    };
+
+    oauth = {
+      kind = "oauth";
+      description = "Generic OAuth 2.0 identity provider.";
+      options =
+        oauthEndpointOptions {
+          authorizationEndpoint = "https://auth.example.com/oauth/authorize";
+          tokenEndpoint = "https://auth.example.com/oauth/token";
+          userEndpoint = "https://auth.example.com/api/user";
+        }
+        // {
+          idAttribute = lib.mkOption {
+            type = lib.types.str;
+            description = "Attribute of the user endpoint response holding the unique user ID.";
+            example = "id";
+          };
+          usePkce = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Use PKCE in the authorization code flow.";
+          };
+          scopes = scopesOption openIdConnectScopes;
+        };
+      credentials = oauthClientCredentials;
+      egressHosts = [ ];
+      assertions = entry: [
+        {
+          assertion = entry.settings.idAttribute != "";
+          message = "${identityProviderSettingsOption entry}.idAttribute must name the attribute holding the unique user ID.";
+        }
+      ];
+      serialize = settings: {
+        inherit (settings)
+          authorizationEndpoint
+          tokenEndpoint
+          userEndpoint
+          idAttribute
+          usePkce
+          scopes
+          ;
+      };
+    };
+
+    google = {
+      kind = "google";
+      description = "Google identity provider.";
+      options.scopes = scopesOption openIdConnectScopes;
+      credentials = oauthClientCredentials;
+      # Endpoints listed by https://accounts.google.com/.well-known/openid-configuration
+      # (checked 2026-12-07).
+      egressHosts = [
+        "accounts.google.com"
+        "oauth2.googleapis.com"
+        "www.googleapis.com"
+        "openidconnect.googleapis.com"
+      ];
+      serialize = settings: { inherit (settings) scopes; };
+    };
+
+    gitlab = {
+      kind = "gitlab";
+      description = "GitLab.com identity provider.";
+      options.scopes = scopesOption openIdConnectScopes;
+      credentials = oauthClientCredentials;
+      egressHosts = [ "gitlab.com" ];
+      serialize = settings: { inherit (settings) scopes; };
+    };
+
+    gitlabSelfHosted = {
+      kind = "gitlab-self-hosted";
+      description = "Self-hosted GitLab identity provider.";
+      options = {
+        issuer = httpsUrlOption {
+          description = "URL of the GitLab instance.";
+          example = "https://gitlab.example.com";
+        };
+        scopes = scopesOption openIdConnectScopes;
+      };
+      credentials = oauthClientCredentials;
+      egressHosts = [ ];
+      serialize = settings: { inherit (settings) issuer scopes; };
+    };
+
+    github = {
+      kind = "github";
+      description = "GitHub.com identity provider.";
+      options.scopes = scopesOption gitHubScopes;
+      credentials = oauthClientCredentials;
+      egressHosts = [
+        "github.com"
+        "api.github.com"
+      ];
+      serialize = settings: { inherit (settings) scopes; };
+    };
+
+    githubEnterprise = {
+      kind = "github-enterprise";
+      description = "GitHub Enterprise Server identity provider.";
+      options =
+        oauthEndpointOptions {
+          authorizationEndpoint = "https://github.example.com/login/oauth/authorize";
+          tokenEndpoint = "https://github.example.com/login/oauth/access_token";
+          userEndpoint = "https://github.example.com/api/v3/user";
+        }
+        // {
+          scopes = scopesOption gitHubScopes;
+        };
+      credentials = oauthClientCredentials;
+      egressHosts = [ ];
+      serialize = settings: {
+        inherit (settings)
+          authorizationEndpoint
+          tokenEndpoint
+          userEndpoint
+          scopes
+          ;
+      };
+    };
+
+    entraId = {
+      kind = "entra-id";
+      description = "Entra ID identity provider.";
+      options = {
+        tenantId = lib.mkOption {
+          type = lib.types.str;
+          description = "Entra ID tenant ID or verified tenant domain.";
+          example = "00000000-0000-0000-0000-000000000000";
+        };
+        scopes = scopesOption (openIdConnectScopes ++ [ "User.Read" ]);
+      };
+      credentials = oauthClientCredentials;
+      egressHosts = [
+        "login.microsoftonline.com"
+        "graph.microsoft.com"
+      ];
+      assertions = entry: [
+        {
+          assertion =
+            entry.settings.tenantId != ""
+            && !(lib.elem (lib.toLower entry.settings.tenantId) multiTenantEntraIdSelectors);
+          message = "${identityProviderSettingsOption entry}.tenantId must name a single tenant by ID or verified domain. ${
+            lib.concatMapStringsSep ", " builtins.toJSON multiTenantEntraIdSelectors
+          } would let accounts outside that tenant sign in.";
+        }
+      ];
+      serialize = settings: { inherit (settings) tenantId scopes; };
+    };
+
+    apple = {
+      kind = "apple";
+      description = "Sign in with Apple identity provider.";
+      options = {
+        teamId = lib.mkOption {
+          type = lib.types.strMatching "[A-Za-z0-9]{10}";
+          description = "Apple Developer team ID.";
+          example = "ABCDE12345";
+        };
+        keyId = lib.mkOption {
+          type = lib.types.strMatching "[A-Za-z0-9]{10}";
+          description = "ID of the Sign in with Apple private key.";
+          example = "ABCDE12345";
+        };
+        scopes = scopesOption [
+          "name"
+          "email"
+        ];
+      };
+      credentials = appleClientCredentials;
+      egressHosts = [ "appleid.apple.com" ];
+      serialize = settings: { inherit (settings) teamId keyId scopes; };
+    };
+  };
+
+  identityProviderType = lib.types.attrTag (
+    lib.mapAttrs (
+      _: providerKind:
+      lib.mkOption {
+        type = lib.types.submodule { inherit (providerKind) options; };
+        inherit (providerKind) description;
+      }
+    ) identityProviderKinds
+  );
+
+  orgLoginPolicyType = lib.types.submodule {
+    options = {
+      allowUsernamePassword = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Allow local username and password sign-in in this organization.
+          Setting this to false requires at least one declared identityProvider.
+          With one identity provider and password login disabled, Zitadel sends
+          sign-in for this organization directly to that provider.
+        '';
+      };
+    }
+    // orgLoginSwitchOptions;
+  };
+
   orgSettingsType = lib.types.submodule {
     options = {
       passwordComplexity =
@@ -211,8 +551,107 @@ let
       branding =
         nullableOption brandingType null
           "Login UI branding for this organization. Null inherits the Zitadel default.";
+      identityProviders = lib.mkOption {
+        type = lib.types.attrsOf identityProviderType;
+        default = { };
+        description = "External identity providers for members of this organization. Attribute names are the provider names in Zitadel.";
+      };
+      loginPolicy =
+        nullableOption orgLoginPolicyType null
+          "Custom login policy for this organization. When null and identityProviders is non-empty, a custom login policy is still created allowing external IdPs with password login enabled and instance policy defaults.";
     };
   };
+
+  sanitizeCredentialName = lib.stringAsChars (
+    c: if builtins.match "[A-Za-z0-9_-]" c != null then c else "-"
+  );
+
+  identityProviderEntriesOf =
+    domain: org:
+    lib.mapAttrsToList (
+      name: idp:
+      let
+        tag = lib.head (lib.attrNames idp);
+        key = "${sanitizeCredentialName domain}-${name}";
+      in
+      {
+        inherit
+          domain
+          name
+          tag
+          key
+          ;
+        settings = idp.${tag};
+        providerKind = identityProviderKinds.${tag};
+        secretName = "zitadel-idp-${key}";
+      }
+    ) org.identityProviders;
+
+  identityProviderEntries = lib.concatLists (
+    lib.mapAttrsToList identityProviderEntriesOf cfg.orgDomains
+  );
+
+  hasIdentityProviders = identityProviderEntries != [ ];
+
+  duplicateIdentityProviderKeys = lib.attrNames (
+    lib.filterAttrs (_: entries: lib.length entries > 1) (
+      lib.groupBy (entry: entry.key) identityProviderEntries
+    )
+  );
+
+  identityProviderOption =
+    entry: "foundrix.services.zitadel.orgDomains.${entry.domain}.identityProviders.${entry.name}";
+
+  identityProviderSettingsOption = entry: "${identityProviderOption entry}.${entry.tag}";
+
+  identityProviderSecret =
+    entry: config.foundrix.services.operator-secrets.secrets.${entry.secretName};
+
+  identityProviderCredentialName =
+    entry: credential: "idp-${entry.key}-${credential.credentialSuffix}";
+
+  identityProviderCredentialPath =
+    entry: credential:
+    "/run/credentials/${cfg.configureService}/${identityProviderCredentialName entry credential}";
+
+  identityProviderEgressHosts = lib.unique (
+    lib.concatMap (entry: entry.providerKind.egressHosts) identityProviderEntries
+  );
+
+  serializeIdentityProvider =
+    entry:
+    entry.providerKind.serialize entry.settings
+    // lib.listToAttrs (
+      map (
+        credential: lib.nameValuePair credential.jsonKey (identityProviderCredentialPath entry credential)
+      ) entry.providerKind.credentials
+    )
+    // {
+      inherit (entry.providerKind) kind;
+      inherit (entry) name;
+    };
+
+  serializeOrgLoginPolicy =
+    org:
+    let
+      lp =
+        if org.loginPolicy != null then
+          org.loginPolicy
+        else
+          {
+            allowUsernamePassword = true;
+            inherit (cfg.policies.loginPolicy) allowRegister forceMfa allowDomainDiscovery;
+          };
+      orgMfa = forceMfaFlags lp.forceMfa;
+    in
+    if org.identityProviders == { } && org.loginPolicy == null then
+      null
+    else
+      {
+        inherit (lp) allowUsernamePassword allowRegister allowDomainDiscovery;
+        allowExternalIdp = (org.identityProviders != { }) || cfg.policies.loginPolicy.allowExternalIdp;
+        inherit (orgMfa) forceMfa forceMfaLocalOnly;
+      };
 
   serializePasswordComplexity = pc: {
     inherit (pc)
@@ -608,10 +1047,12 @@ let
     };
     orgs =
       let
-        mapped = lib.mapAttrs (_: org: {
+        mapped = lib.mapAttrs (domain: org: {
           passwordComplexity =
             if org.passwordComplexity != null then serializePasswordComplexity org.passwordComplexity else null;
           branding = if org.branding != null then serializeBranding org.branding else null;
+          identityProviders = map serializeIdentityProvider (identityProviderEntriesOf domain org);
+          loginPolicy = serializeOrgLoginPolicy org;
         }) cfg.orgDomains;
       in
       if mapped == { } then null else mapped;
@@ -675,6 +1116,8 @@ in
   imports = [
     foundrixModules.services.database
     foundrixModules.services.secrets
+    foundrixModules.services.operator-secrets
+    foundrixModules.services.nftables-dns
   ];
 
   options = namespaced __curPos {
@@ -846,42 +1289,16 @@ in
         };
       };
       loginPolicy = {
-        allowRegister = lib.mkOption {
-          type = lib.types.bool;
-          default = false;
-          description = "Allow self-registration of new users";
-        };
         allowExternalIdp = lib.mkOption {
           type = lib.types.bool;
           default = false;
           description = "Allow login with external identity providers";
         };
-        forceMfa = lib.mkOption {
-          type = lib.types.enum [
-            "off"
-            "local"
-            "all"
-          ];
-          default = "off";
-          description = ''
-            Which logins require a second factor.
-
-            - `"off"`: do not require a second factor (Zitadel default).
-            - `"local"`: require a second factor only on logins Zitadel checks
-              itself (such as password), letting external identity providers
-              handle their own MFA.
-            - `"all"`: require a second factor on every login.
-          '';
-        };
-        allowDomainDiscovery = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = ''
-            Match the `@domain` suffix of an unknown login name against
-            verified organization domains and route to that organization's
-            login policy (Zitadel default: true).
-          '';
-        };
+      }
+      // loginSwitchOptions {
+        allowRegister = false;
+        forceMfa = "off";
+        allowDomainDiscovery = true;
       };
       disallowPublicOrgRegistration = lib.mkOption {
         type = lib.types.bool;
@@ -1067,7 +1484,43 @@ in
               assertion = duplicateConsumerAppNames == [ ];
               message = "foundrix.services.zitadel: apps with a consumer write their credentials to ${consumerCredentialsDir}/<app name>, so their names must be unique across projects. Duplicated: ${lib.concatStringsSep ", " duplicateConsumerAppNames}.";
             }
+          ]
+          ++ lib.mapAttrsToList (domain: org: {
+            assertion =
+              org.loginPolicy == null || org.loginPolicy.allowUsernamePassword || org.identityProviders != { };
+            message = "foundrix.services.zitadel.orgDomains.${domain}.loginPolicy.allowUsernamePassword is false, which requires at least one entry in foundrix.services.zitadel.orgDomains.${domain}.identityProviders; otherwise nobody can sign in to this organization.";
+          }) cfg.orgDomains
+          ++ map (entry: {
+            assertion = builtins.match "[A-Za-z0-9][A-Za-z0-9_-]*" entry.name != null;
+            message = "${identityProviderOption entry}: the provider name must start with a letter or digit and contain only letters, digits, \"_\" and \"-\".";
+          }) identityProviderEntries
+          ++ lib.concatMap (entry: entry.providerKind.assertions entry) identityProviderEntries
+          ++ [
+            {
+              assertion = duplicateIdentityProviderKeys == [ ];
+              message = "foundrix.services.zitadel: identity provider credentials are named after the organization domain and provider name with every character outside [A-Za-z0-9_-] replaced by \"-\", so these must be unique across organizations. Duplicated: ${lib.concatStringsSep ", " duplicateIdentityProviderKeys}.";
+            }
           ];
+
+        foundrix.services.operator-secrets.secrets = lib.listToAttrs (
+          map (
+            entry:
+            lib.nameValuePair entry.secretName {
+              description = "Identity provider ${entry.name} for organization ${entry.domain} (register callback URI https://${cfg.webDomain}/ui/login/login/externalidp/callback)";
+              fields = lib.listToAttrs (
+                map (
+                  credential: lib.nameValuePair credential.field { inherit (credential) description sensitive; }
+                ) entry.providerKind.credentials
+              );
+              validateCommand = null;
+            }
+          ) identityProviderEntries
+        );
+
+        foundrix.services.nftables-dns.allowedConnections = map (host: {
+          inherit host;
+          ports = [ 443 ];
+        }) identityProviderEgressHosts;
 
         foundrix.services.database.databases.${cfg.database.name} = {
           user = cfg.database.name;
@@ -1236,14 +1689,26 @@ in
             "zitadel-ready.service"
           ]
           ++ userPasswordServices
-          ++ lib.optional hasConsumerApps "nss-user-lookup.target";
-          wants = lib.optional hasConsumerApps "nss-user-lookup.target";
+          ++ lib.optional hasConsumerApps "nss-user-lookup.target"
+          ++ lib.optional hasIdentityProviders config.foundrix.services.operator-secrets.service;
+          wants =
+            lib.optional hasConsumerApps "nss-user-lookup.target"
+            ++ lib.optional hasIdentityProviders config.foundrix.services.operator-secrets.service;
           wantedBy = [ "multi-user.target" ];
 
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
             TimeoutStartSec = "infinity";
+            LoadCredential = lib.concatMap (
+              entry:
+              map (
+                credential:
+                "${identityProviderCredentialName entry credential}:${
+                  (identityProviderSecret entry).fields.${credential.field}.path
+                }"
+              ) entry.providerKind.credentials
+            ) identityProviderEntries;
             ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net --allow-write=${lib.concatStringsSep "," configureWritablePaths} ${configureScript} configure ${desiredStateFile}";
           };
         };

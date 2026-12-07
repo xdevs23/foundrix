@@ -52,9 +52,67 @@ interface InstanceSettings {
   secretGenerators: Record<string, SecretGeneratorConfig> | null;
 }
 
+export enum IdentityProviderKind {
+  Oidc = "oidc",
+  OAuth = "oauth",
+  Google = "google",
+  GitLab = "gitlab",
+  GitLabSelfHosted = "gitlab-self-hosted",
+  GitHub = "github",
+  GitHubEnterprise = "github-enterprise",
+  EntraId = "entra-id",
+  Apple = "apple",
+}
+
+interface ClientSecretPath {
+  clientSecretPath: string;
+}
+
+interface OAuthEndpoints {
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  userEndpoint: string;
+}
+
+interface IdentityProviderSettingsByKind {
+  [IdentityProviderKind.Oidc]: ClientSecretPath & { issuer: string };
+  [IdentityProviderKind.OAuth]: ClientSecretPath & OAuthEndpoints & { idAttribute: string; usePkce: boolean };
+  [IdentityProviderKind.Google]: ClientSecretPath;
+  [IdentityProviderKind.GitLab]: ClientSecretPath;
+  [IdentityProviderKind.GitLabSelfHosted]: ClientSecretPath & { issuer: string };
+  [IdentityProviderKind.GitHub]: ClientSecretPath;
+  [IdentityProviderKind.GitHubEnterprise]: ClientSecretPath & OAuthEndpoints;
+  [IdentityProviderKind.EntraId]: ClientSecretPath & { tenantId: string };
+  [IdentityProviderKind.Apple]: { teamId: string; keyId: string; privateKeyPath: string };
+}
+
+type IdentityProviderSpecOfKind<K extends IdentityProviderKind> =
+  & {
+    kind: K;
+    name: string;
+    clientIdPath: string;
+    scopes: string[];
+  }
+  & IdentityProviderSettingsByKind[K];
+
+export type IdentityProviderSpec = {
+  [K in IdentityProviderKind]: IdentityProviderSpecOfKind<K>;
+}[IdentityProviderKind];
+
+export interface OrgLoginPolicySpec {
+  allowUsernamePassword: boolean;
+  allowRegister: boolean;
+  allowExternalIdp: boolean;
+  forceMfa: boolean;
+  forceMfaLocalOnly: boolean;
+  allowDomainDiscovery: boolean;
+}
+
 interface OrgSettings {
   passwordComplexity: PasswordComplexityPolicy | null;
   branding: LabelPolicy | null;
+  identityProviders: IdentityProviderSpec[];
+  loginPolicy: OrgLoginPolicySpec | null;
 }
 
 export interface DesiredState {
@@ -225,6 +283,202 @@ function buildLoginPolicyUpdate(
     disableLoginWithEmail: current.disableLoginWithEmail ?? false,
     disableLoginWithPhone: current.disableLoginWithPhone ?? false,
     ...overrides,
+  };
+}
+
+enum IdpOwnerType {
+  Org = "IDP_OWNER_TYPE_ORG",
+}
+
+enum ZitadelProviderType {
+  GenericOidc = "PROVIDER_TYPE_OIDC",
+  OAuth = "PROVIDER_TYPE_OAUTH",
+  Google = "PROVIDER_TYPE_GOOGLE",
+  GitLab = "PROVIDER_TYPE_GITLAB",
+  GitLabSelfHosted = "PROVIDER_TYPE_GITLAB_SELF_HOSTED",
+  GitHub = "PROVIDER_TYPE_GITHUB",
+  GitHubEnterprise = "PROVIDER_TYPE_GITHUB_ES",
+  AzureAd = "PROVIDER_TYPE_AZURE_AD",
+  Apple = "PROVIDER_TYPE_APPLE",
+}
+
+enum ZitadelProviderEndpoint {
+  GenericOidc = "generic_oidc",
+  OAuth = "oauth",
+  Google = "google",
+  GitLab = "gitlab",
+  GitLabSelfHosted = "gitlab_self_hosted",
+  GitHub = "github",
+  GitHubEnterprise = "github_es",
+  AzureAd = "azure",
+  Apple = "apple",
+}
+
+interface OrgIdentityProvider {
+  id: string;
+  name: string;
+  type: string;
+  owner: string;
+}
+
+interface IdentityProviderOptions {
+  isLinkingAllowed: boolean;
+  isCreationAllowed: boolean;
+  isAutoCreation: boolean;
+  isAutoUpdate: boolean;
+}
+
+interface ClientSecretCredentials {
+  clientId: string;
+  clientSecret: string;
+}
+
+interface PrivateKeyCredentials {
+  clientId: string;
+  privateKey: string;
+}
+
+interface IdentityProviderRequestFieldsByEndpoint {
+  [ZitadelProviderEndpoint.GenericOidc]: ClientSecretCredentials & {
+    issuer: string;
+    isIdTokenMapping: boolean;
+    usePkce: boolean;
+  };
+  [ZitadelProviderEndpoint.OAuth]: ClientSecretCredentials & OAuthEndpoints & { idAttribute: string; usePkce: boolean };
+  [ZitadelProviderEndpoint.Google]: ClientSecretCredentials;
+  [ZitadelProviderEndpoint.GitLab]: ClientSecretCredentials;
+  [ZitadelProviderEndpoint.GitLabSelfHosted]: ClientSecretCredentials & { issuer: string };
+  [ZitadelProviderEndpoint.GitHub]: ClientSecretCredentials;
+  [ZitadelProviderEndpoint.GitHubEnterprise]: ClientSecretCredentials & OAuthEndpoints;
+  [ZitadelProviderEndpoint.AzureAd]: ClientSecretCredentials & { tenant: { tenantId: string }; emailVerified: boolean };
+  [ZitadelProviderEndpoint.Apple]: PrivateKeyCredentials & { teamId: string; keyId: string };
+}
+
+type IdentityProviderRequestOfEndpoint<E extends ZitadelProviderEndpoint> =
+  & {
+    name: string;
+    scopes: string[];
+    providerOptions: IdentityProviderOptions;
+  }
+  & IdentityProviderRequestFieldsByEndpoint[E];
+
+type IdentityProviderRequest = {
+  [E in ZitadelProviderEndpoint]: IdentityProviderRequestOfEndpoint<E>;
+}[ZitadelProviderEndpoint];
+
+interface LoginPolicyIdpReference {
+  idpId: string;
+  ownerType: IdpOwnerType;
+}
+
+interface AddCustomLoginPolicyRequest extends UpdateLoginPolicyRequest {
+  secondFactors: string[];
+  multiFactors: string[];
+  idps: LoginPolicyIdpReference[];
+}
+
+type JsonObject = { readonly [field: string]: unknown };
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isBoolean(value: unknown): value is boolean {
+  return typeof value === "boolean";
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+const PROTO_DURATION_PATTERN = /^\d+(\.\d+)?s$/;
+
+function isProtoDuration(value: unknown): value is ProtoDuration {
+  return typeof value === "string" && PROTO_DURATION_PATTERN.test(value);
+}
+
+function isPasswordlessType(value: unknown): value is PasswordlessType {
+  return Object.values(PasswordlessType).some((type) => type === value);
+}
+
+function readObject(value: unknown, what: string): JsonObject {
+  if (!isJsonObject(value)) throw new Error(`Zitadel returned ${what} that is not a JSON object`);
+  return value;
+}
+
+function readString(object: JsonObject, field: string, what: string): string {
+  const value = object[field];
+  if (!isString(value)) throw new Error(`Zitadel returned ${what} without a string ${field}`);
+  return value;
+}
+
+function readOptional<T>(
+  object: JsonObject,
+  field: string,
+  what: string,
+  isExpected: (value: unknown) => value is T,
+): T | undefined {
+  const value = object[field];
+  if (value === undefined) return undefined;
+  if (!isExpected(value)) throw new Error(`Zitadel returned ${what} with an unreadable ${field}`);
+  return value;
+}
+
+function readOptionalList(object: JsonObject, field: string, what: string): readonly unknown[] {
+  const value = object[field];
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error(`Zitadel returned ${what} whose ${field} is not a list`);
+  return value;
+}
+
+function readOptionalStringList(object: JsonObject, field: string, what: string): string[] {
+  return readOptionalList(object, field, what).map((item) => {
+    if (!isString(item)) throw new Error(`Zitadel returned ${what} whose ${field} holds a non-string`);
+    return item;
+  });
+}
+
+function readListResult<T>(response: unknown, what: string, readItem: (item: unknown) => T): T[] {
+  return readOptionalList(readObject(response, what), "result", what).map(readItem);
+}
+
+function readCreatedId(response: unknown, what: string): string {
+  return readString(readObject(response, what), "id", what);
+}
+
+function readOrgIdentityProvider(value: unknown): OrgIdentityProvider {
+  const what = "an identity provider";
+  const provider = readObject(value, what);
+  return {
+    id: readString(provider, "id", what),
+    name: readString(provider, "name", what),
+    type: readString(provider, "type", what),
+    owner: readString(provider, "owner", what),
+  };
+}
+
+function readLoginPolicy(policy: JsonObject): LoginPolicyResponse {
+  const what = "a login policy";
+  const flag = (field: string) => readOptional(policy, field, what, isBoolean);
+  const duration = (field: string) => readOptional(policy, field, what, isProtoDuration);
+  return {
+    allowUsernamePassword: flag("allowUsernamePassword"),
+    allowRegister: flag("allowRegister"),
+    allowExternalIdp: flag("allowExternalIdp"),
+    forceMfa: flag("forceMfa"),
+    forceMfaLocalOnly: flag("forceMfaLocalOnly"),
+    passwordlessType: readOptional(policy, "passwordlessType", what, isPasswordlessType),
+    hidePasswordReset: flag("hidePasswordReset"),
+    ignoreUnknownUsernames: flag("ignoreUnknownUsernames"),
+    defaultRedirectUri: readOptional(policy, "defaultRedirectUri", what, isString),
+    passwordCheckLifetime: duration("passwordCheckLifetime"),
+    externalLoginCheckLifetime: duration("externalLoginCheckLifetime"),
+    mfaInitSkipLifetime: duration("mfaInitSkipLifetime"),
+    secondFactorCheckLifetime: duration("secondFactorCheckLifetime"),
+    multiFactorCheckLifetime: duration("multiFactorCheckLifetime"),
+    allowDomainDiscovery: flag("allowDomainDiscovery"),
+    disableLoginWithEmail: flag("disableLoginWithEmail"),
+    disableLoginWithPhone: flag("disableLoginWithPhone"),
   };
 }
 
@@ -403,10 +657,9 @@ export class ZitadelClient {
   }
 
   async getLoginPolicy(): Promise<LoginPolicyResponse> {
-    const resp = (await this.request("GET", "/admin/v1/policies/login")) as {
-      policy: LoginPolicyResponse;
-    };
-    return resp.policy;
+    const what = "a login policy";
+    const response = readObject(await this.request("GET", "/admin/v1/policies/login"), what);
+    return readLoginPolicy(readObject(response.policy, what));
   }
 
   async updateLoginPolicy(policy: UpdateLoginPolicyRequest): Promise<void> {
@@ -772,6 +1025,76 @@ export class ZitadelClient {
 
   async activateCustomLabelPolicy(orgId: string): Promise<void> {
     await this.request("POST", "/management/v1/policies/label/_activate", {}, orgId);
+  }
+
+  async listOrgIdentityProviders(orgId: string): Promise<OrgIdentityProvider[]> {
+    const response = await this.request("POST", "/management/v1/idps/templates/_search", {
+      queries: [{ ownerTypeQuery: { ownerType: IdpOwnerType.Org } }],
+    }, orgId);
+    return readListResult(response, "an identity provider list", readOrgIdentityProvider);
+  }
+
+  async addOrgIdentityProvider(
+    orgId: string,
+    endpoint: ZitadelProviderEndpoint,
+    provider: IdentityProviderRequest,
+  ): Promise<string> {
+    const response = await this.request("POST", `/management/v1/idps/${endpoint}`, provider, orgId);
+    return readCreatedId(response, `a created ${endpoint} identity provider`);
+  }
+
+  async updateOrgIdentityProvider(
+    orgId: string,
+    endpoint: ZitadelProviderEndpoint,
+    id: string,
+    provider: IdentityProviderRequest,
+  ): Promise<void> {
+    await this.request("PUT", `/management/v1/idps/${endpoint}/${id}`, provider, orgId);
+  }
+
+  async getOrgLoginPolicy(orgId: string): Promise<{ policy: LoginPolicyResponse; isDefault: boolean }> {
+    const what = "a login policy";
+    const response = readObject(await this.request("GET", "/management/v1/policies/login", undefined, orgId), what);
+    const policy = readObject(response.policy, what);
+    const isDefault = readOptional(response, "isDefault", what, isBoolean) ??
+      readOptional(policy, "isDefault", what, isBoolean) ??
+      false;
+    return { policy: readLoginPolicy(policy), isDefault };
+  }
+
+  async listOrgLoginPolicySecondFactors(orgId: string): Promise<string[]> {
+    const what = "a second factor list";
+    const response = await this.request("POST", "/management/v1/policies/login/second_factors/_search", {}, orgId);
+    return readOptionalStringList(readObject(response, what), "result", what);
+  }
+
+  async listOrgLoginPolicyMultiFactors(orgId: string): Promise<string[]> {
+    const what = "a multi-factor list";
+    const response = await this.request("POST", "/management/v1/policies/login/auth_factors/_search", {}, orgId);
+    return readOptionalStringList(readObject(response, what), "result", what);
+  }
+
+  async addCustomOrgLoginPolicy(orgId: string, policy: AddCustomLoginPolicyRequest): Promise<void> {
+    await this.request("POST", "/management/v1/policies/login", policy, orgId);
+  }
+
+  async updateCustomOrgLoginPolicy(orgId: string, policy: UpdateLoginPolicyRequest): Promise<void> {
+    await this.request("PUT", "/management/v1/policies/login", policy, orgId);
+  }
+
+  async listOrgLoginPolicyIdps(orgId: string): Promise<{ idpId: string }[]> {
+    const what = "a login policy identity provider list";
+    const response = await this.request("POST", "/management/v1/policies/login/idps/_search", {}, orgId);
+    return readListResult(response, what, (link) => ({ idpId: readString(readObject(link, what), "idpId", what) }));
+  }
+
+  async addIdpToOrgLoginPolicy(orgId: string, idpId: string): Promise<void> {
+    const link: LoginPolicyIdpReference = { idpId, ownerType: IdpOwnerType.Org };
+    await this.request("POST", "/management/v1/policies/login/idps", link, orgId);
+  }
+
+  async removeIdpFromOrgLoginPolicy(orgId: string, idpId: string): Promise<void> {
+    await this.request("DELETE", `/management/v1/policies/login/idps/${idpId}`, undefined, orgId);
   }
 
   // Actions v1 API
@@ -1776,6 +2099,240 @@ export async function convergeOrgBranding(
   console.log("Org branding activated");
 }
 
+// The first sign-in creates the account from the provider's claims and each
+// later sign-in refreshes them. Linking stays off: it would let a provider
+// account take over an existing user whose email address matches.
+const IDENTITY_PROVIDER_OPTIONS: IdentityProviderOptions = {
+  isLinkingAllowed: false,
+  isCreationAllowed: true,
+  isAutoCreation: true,
+  isAutoUpdate: true,
+};
+
+type IdentityProviderKindAdapter<K extends IdentityProviderKind> = {
+  [E in ZitadelProviderEndpoint]: {
+    endpoint: E;
+    providerType: ZitadelProviderType;
+    readRequestFields(spec: IdentityProviderSpecOfKind<K>): Promise<IdentityProviderRequestFieldsByEndpoint[E]>;
+  };
+}[ZitadelProviderEndpoint];
+
+async function readIdentityProviderCredential(providerName: string, path: string): Promise<string> {
+  const value = await Deno.readTextFile(path);
+  if (value === "") {
+    throw new Error(`The credential file ${path} of identity provider ${providerName} is empty`);
+  }
+  return value;
+}
+
+async function readClientSecretCredentials(
+  spec: { name: string; clientIdPath: string } & ClientSecretPath,
+): Promise<ClientSecretCredentials> {
+  return {
+    clientId: await readIdentityProviderCredential(spec.name, spec.clientIdPath),
+    clientSecret: await readIdentityProviderCredential(spec.name, spec.clientSecretPath),
+  };
+}
+
+// Zitadel takes the private key as a proto3 `bytes` field, which proto3 JSON
+// carries as base64: https://protobuf.dev/programming-guides/json/
+// (checked 2026-12-07).
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+async function readPrivateKeyCredentials(
+  spec: IdentityProviderSpecOfKind<IdentityProviderKind.Apple>,
+): Promise<PrivateKeyCredentials> {
+  const privateKey = await readIdentityProviderCredential(spec.name, spec.privateKeyPath);
+  if (!BASE64_PATTERN.test(privateKey)) {
+    throw new Error(`The credential file ${spec.privateKeyPath} of identity provider ${spec.name} is not base64`);
+  }
+  return {
+    clientId: await readIdentityProviderCredential(spec.name, spec.clientIdPath),
+    privateKey,
+  };
+}
+
+const IDENTITY_PROVIDER_KIND_ADAPTERS: { [K in IdentityProviderKind]: IdentityProviderKindAdapter<K> } = {
+  [IdentityProviderKind.Oidc]: {
+    endpoint: ZitadelProviderEndpoint.GenericOidc,
+    providerType: ZitadelProviderType.GenericOidc,
+    readRequestFields: async (spec) => ({
+      ...(await readClientSecretCredentials(spec)),
+      issuer: spec.issuer,
+      isIdTokenMapping: false,
+      usePkce: true,
+    }),
+  },
+  [IdentityProviderKind.OAuth]: {
+    endpoint: ZitadelProviderEndpoint.OAuth,
+    providerType: ZitadelProviderType.OAuth,
+    readRequestFields: async (spec) => ({
+      ...(await readClientSecretCredentials(spec)),
+      authorizationEndpoint: spec.authorizationEndpoint,
+      tokenEndpoint: spec.tokenEndpoint,
+      userEndpoint: spec.userEndpoint,
+      idAttribute: spec.idAttribute,
+      usePkce: spec.usePkce,
+    }),
+  },
+  [IdentityProviderKind.Google]: {
+    endpoint: ZitadelProviderEndpoint.Google,
+    providerType: ZitadelProviderType.Google,
+    readRequestFields: readClientSecretCredentials,
+  },
+  [IdentityProviderKind.GitLab]: {
+    endpoint: ZitadelProviderEndpoint.GitLab,
+    providerType: ZitadelProviderType.GitLab,
+    readRequestFields: readClientSecretCredentials,
+  },
+  [IdentityProviderKind.GitLabSelfHosted]: {
+    endpoint: ZitadelProviderEndpoint.GitLabSelfHosted,
+    providerType: ZitadelProviderType.GitLabSelfHosted,
+    readRequestFields: async (spec) => ({
+      ...(await readClientSecretCredentials(spec)),
+      issuer: spec.issuer,
+    }),
+  },
+  [IdentityProviderKind.GitHub]: {
+    endpoint: ZitadelProviderEndpoint.GitHub,
+    providerType: ZitadelProviderType.GitHub,
+    readRequestFields: readClientSecretCredentials,
+  },
+  [IdentityProviderKind.GitHubEnterprise]: {
+    endpoint: ZitadelProviderEndpoint.GitHubEnterprise,
+    providerType: ZitadelProviderType.GitHubEnterprise,
+    readRequestFields: async (spec) => ({
+      ...(await readClientSecretCredentials(spec)),
+      authorizationEndpoint: spec.authorizationEndpoint,
+      tokenEndpoint: spec.tokenEndpoint,
+      userEndpoint: spec.userEndpoint,
+    }),
+  },
+  [IdentityProviderKind.EntraId]: {
+    endpoint: ZitadelProviderEndpoint.AzureAd,
+    providerType: ZitadelProviderType.AzureAd,
+    readRequestFields: async (spec) => ({
+      ...(await readClientSecretCredentials(spec)),
+      tenant: { tenantId: spec.tenantId },
+      emailVerified: true,
+    }),
+  },
+  [IdentityProviderKind.Apple]: {
+    endpoint: ZitadelProviderEndpoint.Apple,
+    providerType: ZitadelProviderType.Apple,
+    readRequestFields: async (spec) => ({
+      ...(await readPrivateKeyCredentials(spec)),
+      teamId: spec.teamId,
+      keyId: spec.keyId,
+    }),
+  },
+};
+
+async function convergeOrgIdentityProvider<K extends IdentityProviderKind>(
+  client: ZitadelClient,
+  orgId: string,
+  spec: IdentityProviderSpecOfKind<K>,
+  existingProviders: readonly OrgIdentityProvider[],
+): Promise<string> {
+  const adapter: IdentityProviderKindAdapter<K> = IDENTITY_PROVIDER_KIND_ADAPTERS[spec.kind];
+  const matching = existingProviders.filter((provider) => provider.name === spec.name);
+  const [existing, ...duplicates] = matching;
+  if (duplicates.length > 0) {
+    throw new Error(`Org ${orgId} has ${matching.length} identity providers named ${spec.name}`);
+  }
+  if (existing !== undefined && existing.type !== adapter.providerType) {
+    throw new Error(
+      `Identity provider ${spec.name} in org ${orgId} has type ${existing.type}, not ${adapter.providerType}; ` +
+        "refusing to overwrite it",
+    );
+  }
+
+  const request: IdentityProviderRequest = {
+    name: spec.name,
+    scopes: spec.scopes,
+    providerOptions: IDENTITY_PROVIDER_OPTIONS,
+    ...(await adapter.readRequestFields(spec)),
+  };
+
+  if (existing === undefined) {
+    console.log(`Creating identity provider ${spec.name} in org ${orgId}`);
+    const id = await client.addOrgIdentityProvider(orgId, adapter.endpoint, request);
+    console.log(`Created identity provider ${spec.name} (${id})`);
+    return id;
+  }
+
+  console.log(`Updating identity provider ${spec.name} (${existing.id}) in org ${orgId}`);
+  await client.updateOrgIdentityProvider(orgId, adapter.endpoint, existing.id, request);
+  return existing.id;
+}
+
+export async function convergeOrgIdentityProviders(
+  client: ZitadelClient,
+  orgId: string,
+  specs: readonly IdentityProviderSpec[],
+): Promise<string[]> {
+  if (specs.length === 0) return [];
+
+  const existingProviders = await client.listOrgIdentityProviders(orgId);
+  const ids: string[] = [];
+  for (const spec of specs) {
+    ids.push(await convergeOrgIdentityProvider(client, orgId, spec, existingProviders));
+  }
+  return ids;
+}
+
+export async function convergeOrgLoginPolicy(
+  client: ZitadelClient,
+  orgId: string,
+  desired: OrgLoginPolicySpec,
+  desiredIdpIds: readonly string[],
+): Promise<void> {
+  const current = await client.getOrgLoginPolicy(orgId);
+
+  if (current.isDefault) {
+    // Copied from the inherited policy: a custom policy that forces MFA
+    // without any factor is rejected by Zitadel.
+    const secondFactors = await client.listOrgLoginPolicySecondFactors(orgId);
+    const multiFactors = await client.listOrgLoginPolicyMultiFactors(orgId);
+    console.log(`Adding custom login policy to org ${orgId}: ${JSON.stringify(desired)}`);
+    await client.addCustomOrgLoginPolicy(orgId, {
+      ...buildLoginPolicyUpdate(current.policy, desired),
+      secondFactors,
+      multiFactors,
+      idps: desiredIdpIds.map((idpId) => ({ idpId, ownerType: IdpOwnerType.Org })),
+    });
+    return;
+  }
+
+  // Linked before the policy update so that turning off password login
+  // never leaves the org without a way to sign in.
+  const linkedIdpIds = new Set((await client.listOrgLoginPolicyIdps(orgId)).map((link) => link.idpId));
+  for (const idpId of desiredIdpIds) {
+    if (linkedIdpIds.has(idpId)) continue;
+    console.log(`Linking identity provider ${idpId} to the login policy of org ${orgId}`);
+    await client.addIdpToOrgLoginPolicy(orgId, idpId);
+  }
+
+  const update = buildLoginPolicyUpdate(current.policy, desired);
+  if (isDeepStrictEqual(update, buildLoginPolicyUpdate(current.policy, {}))) {
+    console.log(`Login policy of org ${orgId} already converged`);
+  } else {
+    console.log(`Updating login policy of org ${orgId}: ${JSON.stringify(desired)}`);
+    await client.updateCustomOrgLoginPolicy(orgId, update);
+  }
+
+  const desiredIdpIdSet = new Set(desiredIdpIds);
+  const undesiredIdpIds = [...linkedIdpIds].filter((idpId) => !desiredIdpIdSet.has(idpId));
+  if (undesiredIdpIds.length === 0) return;
+
+  // Links to instance providers are not declared per org and stay.
+  const orgProviderIds = new Set((await client.listOrgIdentityProviders(orgId)).map((provider) => provider.id));
+  for (const idpId of undesiredIdpIds.filter((id) => orgProviderIds.has(id))) {
+    console.log(`Unlinking identity provider ${idpId} from the login policy of org ${orgId}`);
+    await client.removeIdpFromOrgLoginPolicy(orgId, idpId);
+  }
+}
+
 async function convergePrivacyPolicy(
   client: ZitadelClient,
   link: string | null,
@@ -1846,6 +2403,10 @@ async function configure(client: ZitadelClient, spec: DesiredState): Promise<voi
       }
       if (orgSettings.branding) {
         await convergeOrgBranding(client, orgId, orgSettings.branding);
+      }
+      const identityProviderIds = await convergeOrgIdentityProviders(client, orgId, orgSettings.identityProviders);
+      if (orgSettings.loginPolicy !== null) {
+        await convergeOrgLoginPolicy(client, orgId, orgSettings.loginPolicy, identityProviderIds);
       }
     }
   }
