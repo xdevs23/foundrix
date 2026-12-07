@@ -14,8 +14,8 @@
         {
           name = "qt-qml";
           publisher = "TheQtCompany";
-          version = "1.17.1";
-          sha256 = "sha256-0QDsMojUacGBeCKzaUhSFOGDOhfuETYVc46e0MvjFIY=";
+          version = "1.17.2";
+          sha256 = "sha256-yZ1eSIbMuJKbNyudCqtuXqOjWbOnoUOsC/6B5lS175Y=";
         }
         # chore: update qt-core extension
         # check https://marketplace.visualstudio.com/items?itemName=TheQtCompany.qt-core for latest version
@@ -23,8 +23,8 @@
         {
           name = "qt-core";
           publisher = "TheQtCompany";
-          version = "1.17.1";
-          sha256 = "sha256-ZqiMHI6SgMLIBcxxsoPXxhqditXXtwZgXwxXv1PKLI8=";
+          version = "1.17.2";
+          sha256 = "sha256-DLafemQEnT6wZfIfCTb59RMO/rCKvkJk3ttB9SNvkP4=";
         }
       ];
     })
