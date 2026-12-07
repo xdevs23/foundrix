@@ -2,7 +2,8 @@
 # solved on the host. `services/secrets.nix` GENERATES secrets; this module
 # COLLECTS them from a human, blocks the boot until each one is present and
 # PROVEN valid, and writes it as an env-file consumers read with
-# `EnvironmentFile=`. See docs/operator-secrets.md.
+# `EnvironmentFile=`, plus one raw file per field for `LoadCredential=`.
+# See docs/operator-secrets.md.
 #
 # This module is the single source of truth for identity — names, ordered
 # field lists, destinations, ownership and the validator argv. It renders
@@ -10,7 +11,7 @@
 # operator-secrets). The spec carries NO secret values, only identity, and
 # is therefore safe in the (world-readable) nix store. Values exist only in
 # the daemon's memory, on the validator's stdin, and in the destination
-# file — never in argv, the environment, the journal or the store.
+# files — never in argv, the environment, the journal or the store.
 #
 # Boot ordering (docs/operator-secrets.md "Boot ordering"): after sshd and
 # the network — the operator must be able to SSH in to answer, and the
@@ -28,43 +29,60 @@
 let
   cfg = namespacedCfg __curPos;
 
-  fieldType = lib.types.submodule {
-    options = {
-      description = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Human-readable hint shown next to the field in the TUI";
-      };
+  fieldType =
+    fieldsDirectory:
+    lib.types.submodule (
+      { name, ... }:
+      {
+        options = {
+          description = lib.mkOption {
+            type = lib.types.str;
+            default = "";
+            description = "Human-readable hint shown next to the field in the TUI";
+          };
 
-      sensitive = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          Whether the TUI masks this field's echo and refuses to pre-fill it
-          into a re-prompt. It is NOT a confidentiality boundary: every field
-          of a secret lands in the same file with the same mode.
-        '';
-      };
+          sensitive = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Whether the TUI masks this field's echo and refuses to pre-fill it
+              into a re-prompt. It is NOT a confidentiality boundary: every field
+              of a secret is written with the same owner and mode.
+            '';
+          };
 
-      order = lib.mkOption {
-        type = lib.types.int;
-        default = 1000;
-        description = ''
-          Sort key deciding the order the operator is asked for the fields
-          in, and the order of the `KEY=VALUE` lines in the output file.
+          order = lib.mkOption {
+            type = lib.types.int;
+            default = 1000;
+            description = ''
+              Sort key deciding the order the operator is asked for the fields
+              in, and the order of the `KEY=VALUE` lines in the output file.
 
-          An attrset has no meaningful order of its own, so ordering is made
-          explicit here: fields are sorted by `order`, ties broken by field
-          name. Leaving every `order` at its default therefore yields a
-          stable alphabetical order; set it only when the prompt should
-          deviate from that (e.g. an identifier before its secret).
-        '';
-      };
-    };
-  };
+              An attrset has no meaningful order of its own, so ordering is made
+              explicit here: fields are sorted by `order`, ties broken by field
+              name. Leaving every `order` at its default therefore yields a
+              stable alphabetical order; set it only when the prompt should
+              deviate from that (e.g. an identifier before its secret).
+            '';
+          };
+
+          path = lib.mkOption {
+            type = lib.types.str;
+            readOnly = true;
+            default = "${fieldsDirectory}/${name}";
+            defaultText = lib.literalExpression ''"<dirOf path>/<secret>.fields/<FIELD>"'';
+            description = ''
+              File containing only this field's value, byte-for-byte as entered
+              and without a trailing newline, with the same owner, group and
+              mode as the secret's `path`. Meant for `LoadCredential=`.
+            '';
+          };
+        };
+      }
+    );
 
   secretType = lib.types.submodule (
-    { name, ... }:
+    { name, config, ... }:
     {
       options = {
         description = lib.mkOption {
@@ -74,7 +92,7 @@ let
         };
 
         fields = lib.mkOption {
-          type = lib.types.attrsOf fieldType;
+          type = lib.types.attrsOf (fieldType "${builtins.dirOf config.path}/${name}.fields");
           description = ''
             Env-file keys making up this secret. Presented to the operator
             and written to the file in `order` (see the `order` option).
@@ -168,17 +186,26 @@ let
   # broken by name. Total (names are unique), hence deterministic.
   orderedFields =
     fields:
-    map (f: { inherit (f) name description sensitive; }) (
-      lib.sort (a: b: if a.order != b.order then a.order < b.order else a.name < b.name) (
-        lib.mapAttrsToList (fieldName: f: { name = fieldName; } // f) fields
-      )
-    );
+    map
+      (f: {
+        inherit (f)
+          name
+          description
+          sensitive
+          path
+          ;
+      })
+      (
+        lib.sort (a: b: if a.order != b.order then a.order < b.order else a.name < b.name) (
+          lib.mapAttrsToList (fieldName: f: { name = fieldName; } // f) fields
+        )
+      );
 
   # Identity only — no values. Safe in the nix store by construction: there
   # is nothing in the option set that could hold a secret.
   specFile = pkgs.writeText "operator-secrets-spec.json" (
     builtins.toJSON {
-      version = 1;
+      version = 2;
       secrets = lib.mapAttrsToList (
         name: s:
         {

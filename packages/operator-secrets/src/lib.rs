@@ -14,7 +14,8 @@
 //! look satisfied), and validator-verdict parsing (a crashed validator
 //! must never look like `invalid`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +58,7 @@ pub struct Spec {
     pub secrets: Vec<SecretSpec>,
 }
 
-pub const SPEC_VERSION: u32 = 1;
+pub const SPEC_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SecretSpec {
@@ -99,9 +100,11 @@ pub struct FieldSpec {
     pub description: String,
     /// Only controls TUI echo and whether the value may be pre-filled
     /// into a re-prompt. It is NOT a confidentiality boundary: every
-    /// field lands in the same file with the same mode.
+    /// field is written with the same owner and mode.
     #[serde(default)]
     pub sensitive: bool,
+    /// File holding only this field's value, for `LoadCredential=`.
+    pub path: String,
 }
 
 fn default_owner() -> String {
@@ -119,6 +122,14 @@ impl SecretSpec {
 
     pub fn field(&self, name: &str) -> Option<&FieldSpec> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Directory holding one file per field. [`Spec::parse`] guarantees
+    /// every field path of a secret has this same parent.
+    pub fn field_directory(&self) -> Option<&Path> {
+        self.fields
+            .first()
+            .and_then(|f| Path::new(&f.path).parent())
     }
 }
 
@@ -157,7 +168,67 @@ impl Spec {
                 }
             }
         }
+        spec.check_field_paths()?;
         Ok(spec)
+    }
+
+    /// The daemon prunes every undeclared entry of a field directory, so a
+    /// field directory must hold nothing but the fields of its own secret:
+    /// no env-file and no field of another secret may ever live there.
+    fn check_field_paths(&self) -> Result<(), String> {
+        let env_files: BTreeSet<&Path> = self.secrets.iter().map(|s| Path::new(&s.path)).collect();
+        let env_directories: BTreeSet<&Path> =
+            env_files.iter().filter_map(|p| p.parent()).collect();
+        let mut field_files: BTreeSet<&Path> = BTreeSet::new();
+        let mut field_directories: BTreeSet<&Path> = BTreeSet::new();
+        for s in &self.secrets {
+            let mut directory: Option<&Path> = None;
+            for f in &s.fields {
+                let path = Path::new(&f.path);
+                let parent = match (path.parent(), path.file_name()) {
+                    (Some(parent), Some(_)) if f.path.starts_with('/') => parent,
+                    _ => {
+                        return Err(format!(
+                            "secret {}: field {} path {:?} must be absolute with a \
+                             directory and a file name",
+                            s.name, f.name, f.path
+                        ));
+                    }
+                };
+                if directory.is_some_and(|d| d != parent) {
+                    return Err(format!(
+                        "secret {}: field paths must share one directory",
+                        s.name
+                    ));
+                }
+                directory = Some(parent);
+                if env_files.contains(path) || !field_files.insert(path) {
+                    return Err(format!(
+                        "secret {}: field {} path {:?} is already used by another file",
+                        s.name, f.name, f.path
+                    ));
+                }
+            }
+            let Some(directory) = directory else {
+                return Err(format!("secret {}: no fields declared", s.name));
+            };
+            if env_files.contains(directory) {
+                return Err(format!(
+                    "secret {}: field directory {} is already used as an env-file",
+                    s.name,
+                    directory.display()
+                ));
+            }
+            if env_directories.contains(directory) || !field_directories.insert(directory) {
+                return Err(format!(
+                    "secret {}: field directory {} must not hold any env-file or the \
+                     fields of another secret",
+                    s.name,
+                    directory.display()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -476,6 +547,13 @@ pub fn check_field_value(v: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Content of a field file: the value byte-for-byte as entered — no
+/// quoting, no escaping and no trailing newline, so a `LoadCredential=`
+/// consumer reads exactly the credential.
+pub fn field_file_bytes(value: &str) -> &[u8] {
+    value.as_bytes()
+}
+
 // --- stored-file classification (pure) --------------------------------------
 
 #[derive(Clone, PartialEq, Eq)]
@@ -628,11 +706,13 @@ mod tests {
                     name: "CLIENT_ID".into(),
                     description: "client identifier".into(),
                     sensitive: false,
+                    path: "/var/credentials/forgejo-oidc.fields/CLIENT_ID".into(),
                 },
                 FieldSpec {
                     name: "CLIENT_SECRET".into(),
                     description: String::new(),
                     sensitive: true,
+                    path: "/var/credentials/forgejo-oidc.fields/CLIENT_SECRET".into(),
                 },
             ],
             path: "/var/credentials/forgejo-oidc.env".into(),
@@ -907,13 +987,13 @@ mod tests {
     #[test]
     fn spec_example_parses() {
         let text = r#"{
-          "version": 1,
+          "version": 2,
           "secrets": [{
             "name": "forgejo-oidc",
             "description": "Forgejo OIDC client credentials",
             "fields": [
-              {"name": "CLIENT_ID"},
-              {"name": "CLIENT_SECRET", "sensitive": true}
+              {"name": "CLIENT_ID", "path": "/var/credentials/forgejo-oidc.fields/CLIENT_ID"},
+              {"name": "CLIENT_SECRET", "sensitive": true, "path": "/var/credentials/forgejo-oidc.fields/CLIENT_SECRET"}
             ],
             "path": "/var/credentials/forgejo-oidc.env",
             "owner": "forgejo",
@@ -928,6 +1008,10 @@ mod tests {
         assert!(!s.fields[0].sensitive);
         assert!(s.fields[1].sensitive);
         assert_eq!(s.validate_command.as_deref().map(<[_]>::len), Some(3));
+        assert_eq!(
+            s.field_directory(),
+            Some(Path::new("/var/credentials/forgejo-oidc.fields"))
+        );
     }
 
     #[test]
@@ -936,7 +1020,7 @@ mod tests {
         // An explicitly empty argv stays rejected (see spec_rejects_nonsense)
         // so a typo'd validator list cannot silently disable validation.
         let spec = Spec::parse(
-            r#"{"version":1,"secrets":[{"name":"a","fields":[{"name":"K"}],"path":"/x"}]}"#,
+            r#"{"version":2,"secrets":[{"name":"a","fields":[{"name":"K","path":"/f/K"}],"path":"/x"}]}"#,
         )
         .expect("spec without validate_command must parse");
         assert_eq!(spec.secrets[0].validate_command, None);
@@ -945,15 +1029,168 @@ mod tests {
     #[test]
     fn spec_rejects_nonsense() {
         let bad = [
-            r#"{"version":2,"secrets":[]}"#,
-            r#"{"version":1,"secrets":[{"name":"a","fields":[],"path":"/x","validate_command":["v"]}]}"#,
-            r#"{"version":1,"secrets":[{"name":"a","fields":[{"name":"K"}],"path":"/x","validate_command":[]}]}"#,
-            r#"{"version":1,"secrets":[{"name":"a","fields":[{"name":"K"}],"path":"rel","validate_command":["v"]}]}"#,
-            r#"{"version":1,"secrets":[{"name":"a","fields":[{"name":"K"}],"path":"/x","mode":"rwx","validate_command":["v"]}]}"#,
-            r#"{"version":1,"secrets":[{"name":"a","fields":[{"name":"bad key"}],"path":"/x","validate_command":["v"]}]}"#,
+            r#"{"version":1,"secrets":[]}"#,
+            r#"{"version":2,"secrets":[{"name":"a","fields":[],"path":"/x","validate_command":["v"]}]}"#,
+            r#"{"version":2,"secrets":[{"name":"a","fields":[{"name":"K","path":"/f/K"}],"path":"/x","validate_command":[]}]}"#,
+            r#"{"version":2,"secrets":[{"name":"a","fields":[{"name":"K","path":"/f/K"}],"path":"rel","validate_command":["v"]}]}"#,
+            r#"{"version":2,"secrets":[{"name":"a","fields":[{"name":"K","path":"/f/K"}],"path":"/x","mode":"rwx","validate_command":["v"]}]}"#,
+            r#"{"version":2,"secrets":[{"name":"a","fields":[{"name":"bad key","path":"/f/K"}],"path":"/x","validate_command":["v"]}]}"#,
+            r#"{"version":2,"secrets":[{"name":"a","fields":[{"name":"K"}],"path":"/x","validate_command":["v"]}]}"#,
         ];
         for b in bad {
             assert!(Spec::parse(b).is_err(), "{b}");
+        }
+    }
+
+    fn spec_with_secrets(secrets: &[(&str, &[&str])]) -> String {
+        let secrets: Vec<serde_json::Value> = secrets
+            .iter()
+            .map(|(env_path, field_paths)| {
+                let fields: Vec<serde_json::Value> = field_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, path)| serde_json::json!({ "name": format!("K{i}"), "path": path }))
+                    .collect();
+                serde_json::json!({ "name": env_path, "path": env_path, "fields": fields })
+            })
+            .collect();
+        serde_json::json!({ "version": SPEC_VERSION, "secrets": secrets }).to_string()
+    }
+
+    fn field_path_error(secrets: &[(&str, &[&str])]) -> String {
+        match Spec::parse(&spec_with_secrets(secrets)) {
+            Ok(_) => panic!("spec {secrets:?} must be rejected"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn spec_accepts_field_directories_of_their_own() {
+        let spec = Spec::parse(&spec_with_secrets(&[
+            (
+                "/var/credentials/a.env",
+                &[
+                    "/var/credentials/a.fields/K0",
+                    "/var/credentials/a.fields/K1",
+                ],
+            ),
+            ("/var/credentials/b.env", &["/var/credentials/b.fields/K0"]),
+        ]));
+        assert!(spec.is_ok(), "{spec:?}");
+    }
+
+    #[test]
+    fn spec_rejects_relative_field_paths() {
+        for path in ["a.fields/K0", "K0", "/"] {
+            let err = field_path_error(&[("/var/credentials/a.env", &[path])]);
+            assert!(err.contains("must be absolute"), "{path}: {err}");
+        }
+    }
+
+    #[test]
+    fn spec_rejects_fields_of_one_secret_in_two_directories() {
+        let err = field_path_error(&[(
+            "/var/credentials/a.env",
+            &["/var/credentials/a.fields/K0", "/var/credentials/other/K1"],
+        )]);
+        assert!(err.contains("share one directory"), "{err}");
+    }
+
+    /// Pruning the field directory would otherwise delete the env-files
+    /// stored beside it.
+    #[test]
+    fn spec_rejects_field_directory_holding_an_env_file() {
+        let own_env_file =
+            field_path_error(&[("/var/credentials/a.env", &["/var/credentials/K0"])]);
+        assert!(
+            own_env_file.contains("must not hold any env-file"),
+            "{own_env_file}"
+        );
+
+        let other_env_file = field_path_error(&[
+            ("/var/credentials/a.env", &["/srv/a.fields/K0"]),
+            ("/srv/a.fields/b.env", &["/srv/b.fields/K0"]),
+        ]);
+        assert!(
+            other_env_file.contains("must not hold any env-file"),
+            "{other_env_file}"
+        );
+    }
+
+    /// A field directory at an env-file path could never be created, and
+    /// writing the env-file would replace the directory.
+    #[test]
+    fn spec_rejects_field_directory_at_an_env_file_path() {
+        let err = field_path_error(&[
+            (
+                "/var/credentials/b.fields",
+                &["/var/credentials/a.fields/K0"],
+            ),
+            ("/var/credentials/b.env", &["/var/credentials/b.fields/K0"]),
+        ]);
+        assert!(err.contains("already used as an env-file"), "{err}");
+    }
+
+    /// Pruning one secret's field directory would otherwise delete the
+    /// field files of the other.
+    #[test]
+    fn spec_rejects_field_directory_shared_by_two_secrets() {
+        let err = field_path_error(&[
+            ("/var/credentials/a.env", &["/var/credentials/shared/K0"]),
+            ("/var/credentials/b.env", &["/var/credentials/shared/K1"]),
+        ]);
+        assert!(err.contains("fields of another secret"), "{err}");
+    }
+
+    #[test]
+    fn spec_rejects_duplicate_field_paths() {
+        let within_one_secret = field_path_error(&[(
+            "/var/credentials/a.env",
+            &[
+                "/var/credentials/a.fields/K0",
+                "/var/credentials/a.fields/K0",
+            ],
+        )]);
+        assert!(
+            within_one_secret.contains("already used"),
+            "{within_one_secret}"
+        );
+
+        let across_secrets = field_path_error(&[
+            ("/var/credentials/a.env", &["/var/credentials/shared/K0"]),
+            ("/var/credentials/b.env", &["/var/credentials/shared/K0"]),
+        ]);
+        assert!(across_secrets.contains("already used"), "{across_secrets}");
+
+        let same_as_env_file = field_path_error(&[
+            ("/var/credentials/a.env", &["/var/credentials/a.fields/K0"]),
+            (
+                "/var/credentials/a.fields/K0",
+                &["/var/credentials/b.fields/K0"],
+            ),
+        ]);
+        assert!(
+            same_as_env_file.contains("already used"),
+            "{same_as_env_file}"
+        );
+    }
+
+    // --- field files ---
+
+    #[test]
+    fn field_file_holds_the_exact_value_bytes() {
+        for value in [
+            "with space",
+            "$(id) ${HOME} $PATH",
+            r#"he said "hi" and 'bye'"#,
+            r"back\slash\",
+            "ü-non-ascii-🔑",
+            " leading and trailing ",
+        ] {
+            let bytes = field_file_bytes(value);
+            assert_eq!(bytes, value.as_bytes(), "{value:?}");
+            assert_eq!(std::str::from_utf8(bytes), Ok(value), "{value:?}");
+            assert!(!bytes.ends_with(b"\n"), "{value:?} must not gain a newline");
         }
     }
 

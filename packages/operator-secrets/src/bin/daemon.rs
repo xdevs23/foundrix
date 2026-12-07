@@ -8,12 +8,13 @@
 //! console and any SSH session share one screen.
 //!
 //! Secret values live in this process's memory, on the validator's stdin
-//! and in the destination file — nowhere else. They are never passed in
+//! and in the destination files — nowhere else. They are never passed in
 //! argv or the environment, never logged, never put in a snapshot (which
 //! goes to every connected client), and never written to the nix store.
 
-use std::collections::BTreeMap;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -29,8 +30,8 @@ use tokio::sync::{mpsc, watch};
 use operator_secrets::{
     ClientMsg, Prompt, SOCKET_PATH, SecretSpec, SecretState, SecretStatus, Snapshot, Spec,
     StoredState, ValidatorRequest, ValidatorStatus, Verdict, accept_submission, classify_stored,
-    encode_env_file, lookup_id, parse_env_file, parse_mode, parse_validator_output, prompt_fields,
-    state_file_for,
+    encode_env_file, field_file_bytes, lookup_id, parse_env_file, parse_mode,
+    parse_validator_output, prompt_fields, state_file_for,
 };
 
 #[derive(Parser)]
@@ -376,58 +377,214 @@ fn getent(db: &str, name: &str) -> Option<u32> {
     lookup_id(&String::from_utf8_lossy(&out.stdout), name)
 }
 
-/// Write the env-file atomically, never world-readable at any instant.
+/// Write the field files first and the env-file last: the env-file is
+/// what the next boot checks, so a crash in between leaves a secret that
+/// is re-synced from it rather than field files that disagree with it.
+fn write_secret(spec: &SecretSpec, ids: &Ids, values: &[(String, String)]) -> Result<()> {
+    sync_field_files(spec, ids, values)?;
+    let path = Path::new(&spec.path);
+    let dir = path
+        .parent()
+        .context("secret path has no parent directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    write_file_atomically(
+        path,
+        ids,
+        secret_mode(spec)?,
+        encode_env_file(values).as_bytes(),
+    )
+}
+
+fn secret_mode(spec: &SecretSpec) -> Result<u32> {
+    parse_mode(&spec.mode).with_context(|| format!("secret {}: invalid mode", spec.name))
+}
+
+/// Write a secret file atomically, never world-readable at any instant.
 ///
 /// The temp file is CREATED with 0600 (an explicit mode, so a permissive
 /// umask cannot widen it), then chowned, then chmodded to the target
 /// mode, and only then renamed into place. A reader therefore sees either
 /// the old file or a complete, correctly-owned new one — never a
 /// half-written or briefly-readable secret.
-fn write_secret(spec: &SecretSpec, ids: &Ids, values: &[(String, String)]) -> Result<()> {
-    let path = Path::new(&spec.path);
+fn write_file_atomically(path: &Path, ids: &Ids, mode: u32, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
     let dir = path
         .parent()
-        .context("secret path has no parent directory")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    let file_name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?;
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = dir.join(tmp_name);
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            bail!("removing stale {}: {e}", tmp.display())
+        }
+        _ => {}
+    }
 
-    let mode = parse_mode(&spec.mode).context("invalid mode")?;
-    let tmp = dir.join(format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("secret"),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-
-    let body = encode_env_file(values);
     {
-        use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(body.as_bytes()).context("writing secret")?;
-        f.sync_all().context("syncing secret")?;
+        f.write_all(bytes)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("syncing {}", tmp.display()))?;
     }
 
-    let cleanup = |e: anyhow::Error| {
-        let _ = std::fs::remove_file(&tmp);
-        e
-    };
-    std::os::unix::fs::chown(&tmp, Some(ids.uid), Some(ids.gid))
-        .map_err(|e| cleanup(anyhow::anyhow!("chown {}: {e}", tmp.display())))?;
-    std::fs::set_permissions(&tmp, PermissionsExt::from_mode(mode))
-        .map_err(|e| cleanup(anyhow::anyhow!("chmod {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| cleanup(anyhow::anyhow!("rename into {}: {e}", path.display())))?;
+    let installed = std::os::unix::fs::chown(&tmp, Some(ids.uid), Some(ids.gid))
+        .with_context(|| format!("chown {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::set_permissions(&tmp, PermissionsExt::from_mode(mode))
+                .with_context(|| format!("chmod {}", tmp.display()))
+        })
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display()))
+        });
+    if let Err(e) = installed {
+        return Err(match std::fs::remove_file(&tmp) {
+            Ok(()) => e,
+            Err(cleanup) => e.context(format!(
+                "also failed to remove {}: {cleanup}",
+                tmp.display()
+            )),
+        });
+    }
 
     // Durability of the rename itself: without this the file can vanish
     // on a power cut and the next boot re-prompts. Best-effort.
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        eprintln!("operator-secrets: syncing directory {}: {e}", dir.display());
+    }
+    Ok(())
+}
+
+/// Bring the field files of one secret in line with `values`: one file per
+/// declared field holding exactly that value, and nothing else in the
+/// field directory.
+///
+/// A field file already holding the right bytes, owner and mode is left
+/// untouched, so units watching it with `PathChanged=` only see real
+/// changes.
+fn sync_field_files(spec: &SecretSpec, ids: &Ids, values: &[(String, String)]) -> Result<()> {
+    let dir = spec
+        .field_directory()
+        .with_context(|| format!("secret {}: no field directory", spec.name))?;
+    prepare_field_dir(dir)?;
+    let mode = secret_mode(spec)?;
+
+    for (key, value) in values {
+        let field = spec
+            .field(key)
+            .with_context(|| format!("secret {}: undeclared field {key}", spec.name))?;
+        let path = Path::new(&field.path);
+        let bytes = field_file_bytes(value);
+        if !field_file_is_current(path, ids, mode, bytes)? {
+            write_file_atomically(path, ids, mode, bytes)
+                .with_context(|| format!("writing field file {}", path.display()))?;
+        }
+    }
+
+    prune_field_dir(spec, dir)
+}
+
+/// Whether `path` is already a regular file with exactly `bytes`, owned by
+/// `ids` and carrying `mode`. A symlink or anything else that is not a
+/// regular file is never current, so it is replaced by the rename.
+fn field_file_is_current(path: &Path, ids: &Ids, mode: u32, bytes: &[u8]) -> Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => bail!("stat {}: {e}", path.display()),
+    };
+    if meta.is_dir() {
+        bail!("{} is a directory, not a field file", path.display());
+    }
+    if !meta.file_type().is_file()
+        || meta.uid() != ids.uid
+        || meta.gid() != ids.gid
+        || meta.mode() & 0o7777 != mode
+    {
+        return Ok(false);
+    }
+    let stored = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(stored == bytes)
+}
+
+/// Create the field directory, or accept an existing one only when nobody
+/// but the daemon's owner can change what is in it: a real directory, not
+/// a symlink, owned by the uid this process runs as (root in production)
+/// and not writable by group or other. Anything else is refused rather
+/// than written into or pruned.
+fn prepare_field_dir(dir: &Path) -> Result<()> {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::DirBuilderExt;
+
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    match DirBuilder::new().mode(0o755).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            bail!("creating {}: {e}", dir.display())
+        }
+        _ => {}
+    }
+
+    let meta = std::fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("field directory {} is not a directory", dir.display());
+    }
+    let euid = effective_uid();
+    if meta.uid() != euid || meta.mode() & 0o022 != 0 {
+        bail!(
+            "field directory {} is writable by others than this daemon's owner \
+             (owned by uid {}, we are uid {}, mode {:04o}); refusing to write \
+             secrets into it",
+            dir.display(),
+            meta.uid(),
+            euid,
+            meta.mode() & 0o7777
+        );
+    }
+    Ok(())
+}
+
+/// Remove every entry of the field directory that is not a declared field
+/// file: fields dropped from the config and temp files left by a crash. A
+/// directory is never removed — it cannot have been written by the daemon,
+/// so it is refused instead.
+fn prune_field_dir(spec: &SecretSpec, dir: &Path) -> Result<()> {
+    let declared: BTreeSet<&OsStr> = spec
+        .fields
+        .iter()
+        .filter_map(|f| Path::new(&f.path).file_name())
+        .collect();
+    let entries = std::fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        if declared.contains(entry.file_name().as_os_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let meta =
+            std::fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+        if meta.is_dir() {
+            bail!(
+                "field directory {} contains the unexpected directory {}; refusing to remove it",
+                dir.display(),
+                path.display()
+            );
+        }
+        std::fs::remove_file(&path)
+            .with_context(|| format!("removing stale field file {}", path.display()))?;
     }
     Ok(())
 }
@@ -535,6 +692,10 @@ async fn satisfy(
             match verdict.status {
                 ValidatorStatus::Valid => {
                     // Steady state: one request, no prompt, boot unattended.
+                    // Field files missing since an upgrade, or drifted
+                    // since, are restored from the proven env-file.
+                    sync_field_files(spec, ids, &values)
+                        .with_context(|| format!("secret {}: syncing field files", spec.name))?;
                     ui.set_secret(
                         &spec.name,
                         SecretState::Satisfied,
@@ -663,11 +824,7 @@ async fn edit_session(
     let chosen = ui.wait_for_choice().await;
     ui.mutate(|s| s.choosing = false);
 
-    let Some((secret, secret_ids)) = spec
-        .secrets
-        .iter()
-        .zip(ids)
-        .find(|(s, _)| s.name == chosen)
+    let Some((secret, secret_ids)) = spec.secrets.iter().zip(ids).find(|(s, _)| s.name == chosen)
     else {
         // A client naming something this host does not declare. Nothing
         // was touched, and saying so beats guessing at what was meant.
@@ -711,6 +868,13 @@ async fn edit_session(
 
 // --- socket directory -------------------------------------------------------
 
+fn effective_uid() -> u32 {
+    // SAFETY: the standard library offers no way to read the effective
+    // uid, so the libc call is unavoidable. geteuid(2) takes no arguments,
+    // touches no memory of ours and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// Make the socket's parent directory private to root, refusing to take
 /// over a directory that is not ours to lock down.
 ///
@@ -747,12 +911,11 @@ fn prepare_socket_dir(dir: &Path) -> Result<()> {
     if !meta.is_dir() {
         bail!("{} exists and is not a directory", dir.display());
     }
-    use std::os::unix::fs::MetadataExt;
     let mode = meta.permissions().mode() & 0o777;
     // "Private to the daemon's owner": owned by the uid this process runs as
     // (root in production, but not necessarily under `cargo test`, where the
     // build user owns temp dirs) and inaccessible to group/other.
-    let euid = unsafe { libc::geteuid() };
+    let euid = effective_uid();
     if meta.uid() != euid || mode & 0o077 != 0 {
         bail!(
             "{} already exists and is not private to this daemon's owner \
@@ -912,6 +1075,7 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use operator_secrets::FieldSpec;
 
     fn vals(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -978,5 +1142,244 @@ mod tests {
         let mode = std::fs::metadata(&base).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- field files ---
+
+    const AWKWARD_SECRET: &str = r#"s3 $(id) "q" 'x' \ ü"#;
+
+    /// A throwaway directory holding one secret's env-file and field
+    /// directory, removed again by [`Fixture::remove`].
+    struct Fixture {
+        base: PathBuf,
+        spec: SecretSpec,
+        ids: Ids,
+    }
+
+    impl Fixture {
+        fn new(test: &str) -> Result<Self> {
+            let base =
+                std::env::temp_dir().join(format!("opsec-fields-{}-{test}", std::process::id()));
+            match std::fs::remove_dir_all(&base) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            std::fs::create_dir_all(&base)?;
+            std::fs::set_permissions(&base, PermissionsExt::from_mode(0o755))?;
+            let owner = std::fs::metadata(&base)?;
+            let field_dir = base.join("app.fields");
+            let field = |name: &str, sensitive| FieldSpec {
+                name: name.into(),
+                description: String::new(),
+                sensitive,
+                path: field_dir.join(name).display().to_string(),
+            };
+            Ok(Self {
+                spec: SecretSpec {
+                    name: "app".into(),
+                    description: String::new(),
+                    fields: vec![field("CLIENT_ID", false), field("CLIENT_SECRET", true)],
+                    path: base.join("app.env").display().to_string(),
+                    owner: owner.uid().to_string(),
+                    group: None,
+                    mode: "0640".into(),
+                    validate_command: None,
+                },
+                ids: Ids {
+                    uid: owner.uid(),
+                    gid: owner.gid(),
+                },
+                base,
+            })
+        }
+
+        fn field_dir(&self) -> PathBuf {
+            self.base.join("app.fields")
+        }
+
+        fn field_path(&self, name: &str) -> PathBuf {
+            self.field_dir().join(name)
+        }
+
+        fn remove(self) -> Result<()> {
+            Ok(std::fs::remove_dir_all(&self.base)?)
+        }
+    }
+
+    fn secret_values(secret: &str) -> Vec<(String, String)> {
+        vals(&[("CLIENT_ID", "app id"), ("CLIENT_SECRET", secret)])
+    }
+
+    #[test]
+    fn write_secret_writes_raw_field_files_beside_the_env_file() -> Result<()> {
+        let fx = Fixture::new("write")?;
+        let values = secret_values(AWKWARD_SECRET);
+        write_secret(&fx.spec, &fx.ids, &values)?;
+
+        assert_eq!(
+            std::fs::read_to_string(&fx.spec.path)?,
+            encode_env_file(&values)
+        );
+        assert_eq!(std::fs::read(fx.field_path("CLIENT_ID"))?, b"app id");
+        assert_eq!(
+            std::fs::read(fx.field_path("CLIENT_SECRET"))?,
+            AWKWARD_SECRET.as_bytes()
+        );
+        for path in [
+            PathBuf::from(&fx.spec.path),
+            fx.field_path("CLIENT_ID"),
+            fx.field_path("CLIENT_SECRET"),
+        ] {
+            let meta = std::fs::metadata(&path)?;
+            assert_eq!(meta.mode() & 0o7777, 0o640, "{}", path.display());
+            assert_eq!((meta.uid(), meta.gid()), (fx.ids.uid, fx.ids.gid));
+        }
+        let dir_mode = std::fs::metadata(fx.field_dir())?.mode() & 0o7777;
+        assert_eq!(
+            dir_mode & 0o022,
+            0,
+            "field directory must not be writable by others"
+        );
+        fx.remove()
+    }
+
+    /// A rewrite renames a new inode into place, so an unchanged inode and
+    /// mtime prove the file was left alone and `PathChanged=` stays quiet.
+    #[test]
+    fn unchanged_field_files_are_not_rewritten() -> Result<()> {
+        let fx = Fixture::new("unchanged")?;
+        let values = secret_values("s3cr3t");
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+        let before = std::fs::metadata(fx.field_path("CLIENT_SECRET"))?;
+
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+        let after = std::fs::metadata(fx.field_path("CLIENT_SECRET"))?;
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.modified()?, before.modified()?);
+
+        sync_field_files(&fx.spec, &fx.ids, &secret_values("rotated"))?;
+        let rotated = std::fs::metadata(fx.field_path("CLIENT_SECRET"))?;
+        assert_ne!(
+            rotated.ino(),
+            before.ino(),
+            "a changed value must be rewritten"
+        );
+        assert_eq!(std::fs::read(fx.field_path("CLIENT_SECRET"))?, b"rotated");
+        fx.remove()
+    }
+
+    #[test]
+    fn missing_or_drifted_field_files_are_restored() -> Result<()> {
+        let fx = Fixture::new("heal")?;
+        let values = secret_values(AWKWARD_SECRET);
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+
+        std::fs::remove_file(fx.field_path("CLIENT_ID"))?;
+        std::fs::write(fx.field_path("CLIENT_SECRET"), b"corrupted\n")?;
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+        assert_eq!(std::fs::read(fx.field_path("CLIENT_ID"))?, b"app id");
+        assert_eq!(
+            std::fs::read(fx.field_path("CLIENT_SECRET"))?,
+            AWKWARD_SECRET.as_bytes()
+        );
+
+        std::fs::set_permissions(fx.field_path("CLIENT_ID"), PermissionsExt::from_mode(0o644))?;
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+        let mode = std::fs::metadata(fx.field_path("CLIENT_ID"))?.mode() & 0o7777;
+        assert_eq!(mode, 0o640, "a widened mode must be narrowed back");
+        fx.remove()
+    }
+
+    #[test]
+    fn symlinked_field_file_is_replaced_not_followed() -> Result<()> {
+        let fx = Fixture::new("symlink-file")?;
+        let values = secret_values("s3cr3t");
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+        let elsewhere = fx.base.join("elsewhere");
+        std::fs::write(&elsewhere, b"s3cr3t")?;
+        std::fs::remove_file(fx.field_path("CLIENT_SECRET"))?;
+        std::os::unix::fs::symlink(&elsewhere, fx.field_path("CLIENT_SECRET"))?;
+
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+        let meta = std::fs::symlink_metadata(fx.field_path("CLIENT_SECRET"))?;
+        assert!(
+            meta.file_type().is_file(),
+            "the symlink must be replaced by a file"
+        );
+        assert_eq!(std::fs::read(fx.field_path("CLIENT_SECRET"))?, b"s3cr3t");
+        assert_eq!(
+            std::fs::read(&elsewhere)?,
+            b"s3cr3t",
+            "the target must be left alone"
+        );
+        fx.remove()
+    }
+
+    #[test]
+    fn undeclared_field_files_are_pruned() -> Result<()> {
+        let fx = Fixture::new("prune")?;
+        let values = secret_values("s3cr3t");
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+        let dropped_field = fx.field_path("OLD_FIELD");
+        let crashed_write = fx.field_path(".CLIENT_SECRET.tmp.4242");
+        std::fs::write(&dropped_field, b"old")?;
+        std::fs::write(&crashed_write, b"half")?;
+
+        sync_field_files(&fx.spec, &fx.ids, &values)?;
+        assert!(!dropped_field.exists(), "a dropped field must be removed");
+        assert!(!crashed_write.exists(), "a stale temp file must be removed");
+        assert!(fx.field_path("CLIENT_ID").exists());
+        assert!(fx.field_path("CLIENT_SECRET").exists());
+        fx.remove()
+    }
+
+    #[test]
+    fn unexpected_directory_in_field_directory_is_refused_not_removed() -> Result<()> {
+        let fx = Fixture::new("prune-dir")?;
+        let nested = fx.field_dir().join("nested");
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(nested.join("keep"), b"keep")?;
+
+        let err = match sync_field_files(&fx.spec, &fx.ids, &secret_values("s3cr3t")) {
+            Ok(()) => bail!("a directory in the field directory must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("refusing to remove"), "{err}");
+        assert_eq!(std::fs::read(nested.join("keep"))?, b"keep");
+        fx.remove()
+    }
+
+    #[test]
+    fn field_directory_writable_by_others_is_refused() -> Result<()> {
+        let fx = Fixture::new("shared-dir")?;
+        std::fs::create_dir_all(fx.field_dir())?;
+        std::fs::set_permissions(fx.field_dir(), PermissionsExt::from_mode(0o775))?;
+
+        let err = match sync_field_files(&fx.spec, &fx.ids, &secret_values("s3cr3t")) {
+            Ok(()) => bail!("a group-writable field directory must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("refusing to write"), "{err}");
+        assert!(!fx.field_path("CLIENT_SECRET").exists());
+        fx.remove()
+    }
+
+    #[test]
+    fn symlinked_field_directory_is_refused() -> Result<()> {
+        let fx = Fixture::new("symlink-dir")?;
+        let target = fx.base.join("target");
+        std::fs::create_dir_all(&target)?;
+        std::os::unix::fs::symlink(&target, fx.field_dir())?;
+
+        let err = match sync_field_files(&fx.spec, &fx.ids, &secret_values("s3cr3t")) {
+            Ok(()) => bail!("a symlinked field directory must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("is not a directory"), "{err}");
+        assert!(
+            std::fs::read_dir(&target)?.next().is_none(),
+            "nothing may be written through it"
+        );
+        fx.remove()
     }
 }
