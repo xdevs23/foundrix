@@ -6,8 +6,8 @@ let
     # chore: update oh-my-zsh revision to latest commit
     # git ls-remote https://github.com/ohmyzsh/ohmyzsh.git HEAD
     # nix flake prefetch github:ohmyzsh/ohmyzsh/<rev> --json | jq -r .hash
-    rev = "cca3bdfbef8c52ef8939ce7911ff68852b949daa";
-    narHash = "sha256-RwuU3bRMxRtdH+TbETZRIHcQYyXaItR4H7ufWL3U4wY=";
+    rev = "2dee1cb94f5221de0bc13f4f3fa3680d58207f9e";
+    narHash = "sha256-y5I3Ejb2hB9rrMzGzZWi2krAEY4DsTMCaO24YZwYfpY=";
   };
 in
 {
