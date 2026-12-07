@@ -149,13 +149,16 @@
         boot.kernelParams = lib.optional cfg.overclocking.unlock "amdgpu.ppfeaturemask=0xfff7ffff";
 
         environment.systemPackages =
-          with (if cfg.useUnstablePackages then pkgsUnstable else pkgs);
+          let
+            packageSet = if cfg.useUnstablePackages then pkgsUnstable else pkgs;
+          in
+          with packageSet;
           [
             opencl-headers
             clinfo
             amdgpu_top
             vulkan-tools
-            nvtopPackages.amd
+            (if lib.versionAtLeast packageSet.lib.version "27.04" then nvtop else nvtopPackages.amd)
           ]
           ++ (if cfg.overclocking.unlock then [ amdgpuClocks ] else [ ]);
 

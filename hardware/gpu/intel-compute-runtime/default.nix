@@ -12,8 +12,8 @@
 # libigc.so.2 and libigdfcl.so.2 of the graphics compiler, and libze_intel_gpu_raytracing.so,
 # which builds the ray tracing acceleration structures. nixpkgs builds the driver with neither
 # directory there. This package holds a copy of the driver with both directories added. On NixOS
-# 26.05 the driver sits in the runtime's drivers output, which the graphics driver directory does
-# not link, and on nixos-unstable in out; joining every output covers both.
+# 26.05 the driver lives in the runtime's drivers output, which the graphics driver directory skips;
+# starting with NixOS 26.11 it lives in out. Joining every output covers both.
 symlinkJoin {
   name = "${intel-compute-runtime.name}-with-libraries";
   paths = map (output: intel-compute-runtime.${output}) intel-compute-runtime.outputs;

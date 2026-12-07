@@ -3,6 +3,7 @@
   imports = [
     (mkPerUserHomeManagerModule __curPos rec {
       home.pointerCursor = {
+        enable = true;
         package = pkgs.rose-pine-cursor;
         gtk.enable = true;
         name = "BreezeX-RosePine-Linux";

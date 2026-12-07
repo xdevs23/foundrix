@@ -6,7 +6,7 @@
   ...
 }:
 let
-  # nixos-unstable deprecated services.pipewire.jack.enable, which sets LD_LIBRARY_PATH for every
+  # NixOS 26.11 deprecated services.pipewire.jack.enable, which sets LD_LIBRARY_PATH for every
   # session, in favor of the pw-jack wrapper.
   jackThroughWrapper = lib.versionAtLeast lib.version "26.10";
 in

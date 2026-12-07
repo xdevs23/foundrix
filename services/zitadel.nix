@@ -1570,6 +1570,18 @@ in
 
         services.zitadel = {
           enable = true;
+          # Since NixOS 26.11, the upstream module launches Zitadel via lib.getExe,
+          # which warns because pkgs.zitadel does not declare meta.mainProgram.
+          # Updating meta directly on the derivation attrset keeps the binary
+          # cache drvPath intact instead of triggering a local rebuild via overrideAttrs.
+          package = lib.mkDefault (
+            pkgs.zitadel
+            // {
+              meta = pkgs.zitadel.meta // {
+                mainProgram = "zitadel";
+              };
+            }
+          );
           tlsMode = "external";
           masterKeyFile = "/run/credentials/zitadel.service/master-key";
           settings = {

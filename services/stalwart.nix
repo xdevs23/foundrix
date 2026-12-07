@@ -164,7 +164,9 @@ in
       description = "Webmail domain for CORS headers (e.g. webmail.example.com)";
     };
 
-    package = lib.mkPackageOption pkgs "stalwart" { };
+    package = lib.mkPackageOption pkgs "stalwart" {
+      default = if lib.versionAtLeast lib.version "26.10" then "stalwart_0_15" else "stalwart";
+    };
 
     httpPort = lib.mkOption {
       type = lib.types.port;

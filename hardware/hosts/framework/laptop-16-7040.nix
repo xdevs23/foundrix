@@ -60,7 +60,7 @@
       ];
       hardware.fw-fanctrl = {
         enable = true;
-        config = {
+        ${if lib.versionAtLeast lib.version "26.10" then "settings" else "config"} = {
           defaultStrategy = "custom";
           strategies.custom = {
             fanSpeedUpdateFrequency = 1;

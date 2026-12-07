@@ -85,18 +85,23 @@ in
           ZES_ENABLE_SYSMAN = 1;
           SYCL_DEVICE_FILTER = "level_zero:gpu";
         };
-        environment.systemPackages = with (if cfg.useUnstablePackages then pkgsUnstable else pkgs); [
-          intel-gmmlib
-          opencl-headers
-          sycl-info
-          oneDNN
-          intel-graphics-compiler
-          intel-gpu-tools
-          clinfo
-          libva-utils
-          vulkan-tools
-          nvtopPackages.intel
-        ];
+        environment.systemPackages =
+          let
+            packageSet = if cfg.useUnstablePackages then pkgsUnstable else pkgs;
+          in
+          with packageSet;
+          [
+            intel-gmmlib
+            opencl-headers
+            sycl-info
+            oneDNN
+            intel-graphics-compiler
+            intel-gpu-tools
+            clinfo
+            libva-utils
+            vulkan-tools
+            (if lib.versionAtLeast packageSet.lib.version "27.04" then nvtop else nvtopPackages.intel)
+          ];
         hardware.enableRedistributableFirmware = true;
         hardware.graphics = {
           enable = true;

@@ -225,7 +225,7 @@ On NixOS 26.05, using `boot.initrd.systemd.repart` also requires:
 boot.initrd.systemd.enable = true;
 ```
 
-NixOS unstable always uses systemd in initrd, and this option has been removed.
+NixOS 26.11 and nixos-unstable always use systemd in initrd, and the option no longer exists there.
 
 ### Partition IDs
 
