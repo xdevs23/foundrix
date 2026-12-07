@@ -199,6 +199,7 @@ let
 
   supabaseInitScripts = "${cfg.supabaseSource}/docker/volumes/db";
   envoyConfigDir = "${cfg.supabaseSource}/docker/volumes/api/envoy";
+  realtimeEntrypoint = "${cfg.supabaseSource}/docker/volumes/realtime/docker-entrypoint.sh";
 
   initScripts = {
     "realtime.sql" = "migrations/99-realtime.sql";
@@ -260,40 +261,37 @@ let
 
       # Envoy is the upstream default API gateway
       # See: https://github.com/orgs/supabase/discussions/48048
-      api-gw =
-        baseService images.envoy
-        // {
-          container_name = "supabase-envoy";
-          ports = [ "${toString cfg.gateway.httpPort}:8000/tcp" ];
-          volumes = [
-            "${envoyConfigDir}/envoy.yaml:/etc/envoy/envoy.yaml:ro"
-            "${envoyConfigDir}/cds.yaml:/etc/envoy/cds.yaml:ro"
-            "${envoyConfigDir}/lds.template.yaml:/etc/envoy/lds.template.yaml:ro"
-            "${envoyConfigDir}/docker-entrypoint.sh:/docker-entrypoint.sh:ro"
+      api-gw = baseService images.envoy // {
+        container_name = "supabase-envoy";
+        ports = [ "${toString cfg.gateway.httpPort}:8000/tcp" ];
+        volumes = [
+          "${envoyConfigDir}/envoy.yaml:/etc/envoy/envoy.yaml:ro"
+          "${envoyConfigDir}/cds.yaml:/etc/envoy/cds.yaml:ro"
+          "${envoyConfigDir}/lds.template.yaml:/etc/envoy/lds.template.yaml:ro"
+          "${envoyConfigDir}/docker-entrypoint.sh:/docker-entrypoint.sh:ro"
+        ];
+        entrypoint = [
+          "/bin/sh"
+          "/docker-entrypoint.sh"
+        ];
+        dns_opt = [ "ndots:1" ];
+        dns_search = ".";
+        # TCP port check because the image includes neither curl nor wget
+        healthcheck = healthcheck {
+          test = [
+            "CMD-SHELL"
+            "timeout 1 bash -c '</dev/tcp/127.0.0.1/8000'"
           ];
-          entrypoint = [
-            "/bin/sh"
-            "/docker-entrypoint.sh"
-          ];
-          # TCP port check because the image includes neither curl nor wget
-          healthcheck = healthcheck {
-            test = [
-              "CMD-SHELL"
-              "timeout 1 bash -c '</dev/tcp/127.0.0.1/8000'"
-            ];
-            interval = "10s";
-          };
-          environment = {
-            ANON_KEY = env "ANON_KEY";
-            SERVICE_ROLE_KEY = env "SERVICE_ROLE_KEY";
-            SUPABASE_PUBLIC_URL = apiExternalUrl;
-            DASHBOARD_USERNAME = cfg.dashboardUsername;
-            DASHBOARD_PASSWORD = env "DASHBOARD_PASSWORD";
-          };
-        }
-        // lib.optionalAttrs cfg.studio.enable {
-          depends_on.studio.condition = "service_healthy";
+          interval = "10s";
         };
+        environment = {
+          ANON_KEY = env "ANON_KEY";
+          SERVICE_ROLE_KEY = env "SERVICE_ROLE_KEY";
+          SUPABASE_PUBLIC_URL = apiExternalUrl;
+          DASHBOARD_USERNAME = cfg.dashboardUsername;
+          DASHBOARD_PASSWORD = env "DASHBOARD_PASSWORD";
+        };
+      };
 
       auth = baseService images.auth // {
         container_name = "supabase-auth";
@@ -304,6 +302,8 @@ let
           API_EXTERNAL_URL = apiExternalUrl;
           GOTRUE_DB_DRIVER = "postgres";
           GOTRUE_DB_DATABASE_URL = dbUrl "supabase_auth_admin";
+          GOTRUE_DB_MAX_POOL_SIZE = "10";
+          GOTRUE_DB_MAX_IDLE_POOL_SIZE = "10";
           GOTRUE_SITE_URL = cfg.siteUrl;
           GOTRUE_URI_ALLOW_LIST = lib.concatStringsSep "," cfg.auth.additionalRedirectUrls;
           GOTRUE_DISABLE_SIGNUP = lib.boolToString (!cfg.auth.enableSignup);
@@ -343,7 +343,6 @@ let
           PGRST_DB_SCHEMAS = lib.concatStringsSep "," cfg.rest.dbSchemas;
           PGRST_DB_ANON_ROLE = "anon";
           PGRST_JWT_SECRET = env "JWT_SECRET";
-          PGRST_DB_USE_LEGACY_GUCS = "false";
           PGRST_APP_SETTINGS_JWT_SECRET = env "JWT_SECRET";
           PGRST_APP_SETTINGS_JWT_EXP = toString cfg.auth.jwtExpiry;
         };
@@ -351,6 +350,12 @@ let
 
       realtime = baseService images.realtime // {
         container_name = "realtime-dev.supabase-realtime";
+        volumes = [ "${realtimeEntrypoint}:/docker-entrypoint.sh:ro" ];
+        entrypoint = [
+          "/bin/sh"
+          "/docker-entrypoint.sh"
+        ];
+        command = [ "/app/bin/server" ];
         healthcheck = healthcheck {
           test = [
             "CMD-SHELL"
@@ -369,7 +374,8 @@ let
           API_JWT_SECRET = env "JWT_SECRET";
           SECRET_KEY_BASE = env "SECRET_KEY_BASE";
           ERL_AFLAGS = "-proto_dist inet_tcp";
-          DNS_NODES = "''";
+          GEN_RPC_SOCKET_IP = "127.0.0.1";
+          CLUSTER_STRATEGIES = "";
           RLIMIT_NOFILE = "10000";
           APP_NAME = "realtime";
           SEED_SELF_HOST = "true";
@@ -381,17 +387,14 @@ let
         container_name = "supabase-storage";
         volumes = [ "${cfg.stateDir}/storage:/var/lib/storage" ];
         healthcheck = wgetHealth "http://storage:5000/status";
-        depends_on = {
-          rest.condition = "service_started";
-          imgproxy.condition = "service_started";
-        };
+        depends_on.imgproxy.condition = "service_started";
         environment = {
           ANON_KEY = env "ANON_KEY";
           SERVICE_KEY = env "SERVICE_ROLE_KEY";
-          POSTGREST_URL = "http://rest:3000";
           PGRST_JWT_SECRET = env "JWT_SECRET";
           DATABASE_URL = dbUrl "supabase_storage_admin";
           FILE_SIZE_LIMIT = cfg.storage.fileSizeLimit;
+          UPLOAD_SIGNED_URL_EXPIRATION_TIME = "7200";
           STORAGE_BACKEND = cfg.storage.backend;
           TENANT_ID = cfg.storage.tenantId;
           REQUEST_ALLOW_X_FORWARDED_PATH = "true";
@@ -430,13 +433,26 @@ let
         environment = {
           IMGPROXY_BIND = ":5001";
           IMGPROXY_LOCAL_FILESYSTEM_ROOT = "/";
-          IMGPROXY_USE_ETAG = "true";
+          IMGPROXY_USE_ETAG = "false";
           IMGPROXY_AUTO_WEBP = "true";
+          IMGPROXY_JPEG_PROGRESSIVE = "true";
+          IMGPROXY_FORMAT_QUALITY = "jpeg=80,avif=62,webp=80";
+          IMGPROXY_MAX_SRC_FILE_SIZE = cfg.storage.fileSizeLimit;
+          IMGPROXY_MAX_ANIMATION_FRAMES = "150";
         };
       };
 
       meta = baseService images.meta // {
         container_name = "supabase-meta";
+        init = true;
+        healthcheck = healthcheck {
+          test = [
+            "CMD"
+            "node"
+            "-e"
+            "fetch('http://localhost:8080/health').then((r) => {if (r.status !== 200) throw new Error(r.status)})"
+          ];
+        };
         environment = {
           PG_META_PORT = "8080";
           PG_META_DB_HOST = pg.host;
@@ -484,6 +500,7 @@ let
     // lib.optionalAttrs cfg.studio.enable {
       studio = baseService images.studio // {
         container_name = "supabase-studio";
+        init = true;
         ports = [ "127.0.0.1:3000:3000" ];
         healthcheck = healthcheck {
           test = [
@@ -938,6 +955,10 @@ in
       {
         assertion = builtins.pathExists envoyConfigDir;
         message = "foundrix.services.supabase.supabaseSource does not contain docker/volumes/api/envoy — update the supabase input to a revision that ships the Envoy gateway configs";
+      }
+      {
+        assertion = builtins.pathExists realtimeEntrypoint;
+        message = "foundrix.services.supabase.supabaseSource is missing docker/volumes/realtime/docker-entrypoint.sh; update the supabase input to a revision that includes the Realtime entrypoint";
       }
     ];
 

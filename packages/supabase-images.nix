@@ -12,10 +12,10 @@ in
 {
   studio = pullImage {
     imageName = "supabase/studio";
-    imageDigest = "sha256:727a7f37b15f4c76c44e0d765e6be231d8d71c67f2933b2df8c6cbcc9b04c5d0";
-    hash = "sha256-QKbHnln7UAFY/0aPjpY1hOB0FNOxJwBn5Bu7lfys0VE=";
+    imageDigest = "sha256:4f8a96d736c1bfb5a5459c4027961b40ea5d58c8326cf7ccdd161a8f9a818925";
+    hash = "sha256-kdahihVN1MJxpYoZ6HbX36pwgLPMGWF4jCGXWNbLxKg=";
     finalImageName = "supabase/studio";
-    finalImageTag = "2026.11.02-sha-a05e7ec";
+    finalImageTag = "2026.11.30-sha-2135b29";
   };
 
   envoy = pullImage {
@@ -28,10 +28,10 @@ in
 
   auth = pullImage {
     imageName = "supabase/gotrue";
-    imageDigest = "sha256:1736a63078f5922b198c4cbe50f80ab9a2d3b54fe8b7b6cfb2e9dc5dbbc12c6b";
-    hash = "sha256-lB1nkhLoqkt73NKGOnRaHi7tIWpX4K/0ppbUb8LPVDI=";
+    imageDigest = "sha256:85c8323c05854ba911a8b2968c513e7e1b4cf7ebf75a30124ae923e7127cf01f";
+    hash = "sha256-poRzKzJG/wM0fBXwe3TmnHxEuppr+KT3SQX+w+EbK80=";
     finalImageName = "supabase/gotrue";
-    finalImageTag = "v2.197.0";
+    finalImageTag = "v2.199.0";
   };
 
   rest = pullImage {
@@ -44,50 +44,50 @@ in
 
   realtime = pullImage {
     imageName = "supabase/realtime";
-    imageDigest = "sha256:25cf375b9b7cb71d90cdf6e04a1a30996e39a8df866ebd0525bba1d959edc8d6";
-    hash = "sha256-10fzp2HyHtLKOmPZtq9pkg/oIy57+q1seZvGdUMWmIw=";
+    imageDigest = "sha256:d7592d8b5dc9dff915ffe4494b32b55cd3e3453f8a60a36ca24e0a97d46b600d";
+    hash = "sha256-Z/C3mCv2u8M/knbnUFw0jtB+nmW8fiNAhwHUS/x6eUo=";
     finalImageName = "supabase/realtime";
-    finalImageTag = "v2.148.3";
+    finalImageTag = "v2.177.1";
   };
 
   storage = pullImage {
     imageName = "supabase/storage-api";
-    imageDigest = "sha256:8526956cb462e9f7d392e9848ec77133b2769982ed614e9753cc687e8e4339a6";
-    hash = "sha256-cmJh6oof/rZOEY/9M2o2sMppyhju+UyEAQKTD9XtKRw=";
+    imageDigest = "sha256:4d72e2a446855a8c5e9c91b5772b39a28e9f492ef032bb30f2bb9e9749efca6f";
+    hash = "sha256-TNYmoAhoBI8eW2AFzawmeOfX+LosrbVipLfiuPlPDLA=";
     finalImageName = "supabase/storage-api";
-    finalImageTag = "v1.89.12";
+    finalImageTag = "v1.98.7";
   };
 
   imgproxy = pullImage {
-    imageName = "darthsim/imgproxy";
-    imageDigest = "sha256:69ae09dbc3349944564cb2f66cf35f80a4a9a78fda73d06061a337849520ab1f";
-    hash = "sha256-BjjUOTzc/HIuMWBjvxOh6SCwk3DtD4n8Sj6FbSnGeBg=";
-    finalImageName = "darthsim/imgproxy";
-    finalImageTag = "v4.0.21";
+    imageName = "ghcr.io/imgproxy/imgproxy";
+    imageDigest = "sha256:cad8bfc8031d75efaeab622454f62a3e10dd1fe3a21056d40ab67aed812388cb";
+    hash = "sha256-cUr7U3TG3lrIoBoGB1bIaBbWZQYWH/RF/OhJ10YeH4I=";
+    finalImageName = "ghcr.io/imgproxy/imgproxy";
+    finalImageTag = "v4.0.25";
   };
 
   meta = pullImage {
     imageName = "supabase/postgres-meta";
-    imageDigest = "sha256:145325b7e39f8ef4931d6e8cfd3f6f4d655de09d72a2ccc96d9513542c2202bd";
-    hash = "sha256-b+rm/c9XS4JI4LvsPataeZI1+Q24LuZTwTNNcB8hAwA=";
+    imageDigest = "sha256:fb86956e979d155e44db9ab3a410177de84030472f71ef9119969c2cd50cc025";
+    hash = "sha256-GatqVu+OmA8A3V9daku3JeDPHq3H/Z+ud82Z5LY3CnE=";
     finalImageName = "supabase/postgres-meta";
-    finalImageTag = "v0.100.0";
+    finalImageTag = "v0.100.1";
   };
 
   functions = pullImage {
     imageName = "supabase/edge-runtime";
-    imageDigest = "sha256:6b850a2ccf0bf50ecac9accff8098095cd191c389c2a53c59b857aa0f53a8343";
-    hash = "sha256-u1uKwDW5mj6HHjUIkVL+/j2xWlV08EmquAJk7G8lymM=";
+    imageDigest = "sha256:24e7dcf98a5da18ee8bbb2f7ed9de8852bdc482a276d07a4a28312fc12b91deb";
+    hash = "sha256-ObzT/NWzI+XNeKFqSXI6VmaUX3uXQ5vKuWhknzFku2o=";
     finalImageName = "supabase/edge-runtime";
-    finalImageTag = "v1.77.9";
+    finalImageTag = "v1.79.2";
   };
 
   supavisor = pullImage {
     imageName = "supabase/supavisor";
-    imageDigest = "sha256:07f1a6098ffc04b80263bca4eb5c3e7bd2e03dfd1fc465aa108d7329000a1a4e";
-    hash = "sha256-hUwheRhSH5PgTmEiUGBMSJnxn3XVrFUWHMCq+Y0PKuw=";
+    imageDigest = "sha256:f3b520dbbb6cac7963d82a59c853346e69d0fe1d1900128cfe104a1a0b0832cf";
+    hash = "sha256-eNjv6RjfTfO/a30ZmeojNhoOdJe/ErTRbcnSDYUhBGM=";
     finalImageName = "supabase/supavisor";
-    finalImageTag = "2.9.13";
+    finalImageTag = "2.10.2";
   };
 
   postgres =
