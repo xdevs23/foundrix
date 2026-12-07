@@ -108,12 +108,20 @@ interface ActionSpec {
 
 type AppSpec = ConfidentialAppSpec | PublicAppSpec;
 
+export interface AppConsumerSpec {
+  clientIdVar: string;
+  user: string;
+  clientIdEnvPath: string;
+  clientSecretPath: string;
+}
+
 interface ConfidentialAppSpec {
   type: "confidential";
   redirectUris: string[];
   outputPath: string;
   accessTokenType: "bearer" | "jwt";
   grantTypes: string[];
+  consumer: AppConsumerSpec | null;
 }
 
 interface PublicAppSpec {
@@ -1121,16 +1129,30 @@ async function ensureParentDir(path: string): Promise<void> {
   }
 }
 
-// Write a credential file atomically: create the temp file with the final
-// mode, fsync it, then rename into place. Zitadel cannot read a client
-// secret back, so this file is the ONLY recoverable copy — a truncate-in-
-// place write that is interrupted would destroy it, and the next converge
-// run would see no stored secret and force-regenerate, silently
-// invalidating every consumer's operator-carried copy. Mirrors what the
-// operator-secrets daemon does for the same reason.
+interface PasswdAccount {
+  uid: number;
+  gid: number;
+}
+
+interface CredentialFileAccess {
+  mode: number;
+  owner: PasswdAccount | null;
+}
+
+const OPERATOR_ONLY_ACCESS: CredentialFileAccess = { mode: 0o600, owner: null };
+
+// Write a credential file atomically: create the temp file readable by its
+// creator only, fsync it, hand it to its owner with its final mode, then
+// rename into place. Zitadel cannot read a client secret back, so this file
+// is the ONLY recoverable copy — a truncate-in-place write that is
+// interrupted would destroy it, and the next converge run would see no
+// stored secret and force-regenerate, silently invalidating every
+// consumer's operator-carried copy. Mirrors what the operator-secrets daemon
+// does for the same reason.
 async function writeCredentialFile(
   path: string,
   contents: string,
+  access: CredentialFileAccess,
 ): Promise<void> {
   await ensureParentDir(path);
   const tmp = `${path}.tmp.${Deno.pid}`;
@@ -1140,17 +1162,69 @@ async function writeCredentialFile(
     mode: 0o600,
   });
   try {
-    await file.write(new TextEncoder().encode(contents));
-    await file.sync();
-  } finally {
-    file.close();
-  }
-  try {
+    try {
+      await file.write(new TextEncoder().encode(contents));
+      await file.sync();
+    } finally {
+      file.close();
+    }
+    await Deno.chmod(tmp, access.mode);
+    if (access.owner !== null) {
+      await Deno.chown(tmp, access.owner.uid, access.owner.gid);
+    }
     await Deno.rename(tmp, path);
   } catch (e) {
     await Deno.remove(tmp).catch(() => {});
     throw e;
   }
+}
+
+const PASSWD_FIELD_COUNT = 7;
+const DECIMAL_ID_PATTERN = /^\d+$/;
+
+function parsePasswdId(field: string | undefined): number | null {
+  if (field === undefined || !DECIMAL_ID_PATTERN.test(field)) return null;
+  const id = Number(field);
+  return Number.isSafeInteger(id) ? id : null;
+}
+
+// Fields as specified by passwd(5): name:password:UID:GID:GECOS:directory:shell.
+export function resolvePasswdUser(passwdText: string, user: string): PasswdAccount {
+  const entries = passwdText
+    .split("\n")
+    .map((line) => line.split(":"))
+    .filter(([name]) => name === user);
+  const [fields, ...duplicates] = entries;
+  if (fields === undefined) {
+    throw new Error(`System account ${user} is not listed in /etc/passwd`);
+  }
+  if (duplicates.length > 0) {
+    throw new Error(`System account ${user} is listed ${entries.length} times in /etc/passwd`);
+  }
+  const uid = parsePasswdId(fields[2]);
+  const gid = parsePasswdId(fields[3]);
+  if (fields.length !== PASSWD_FIELD_COUNT || uid === null || gid === null) {
+    throw new Error(`The /etc/passwd entry of system account ${user} is malformed`);
+  }
+  return { uid, gid };
+}
+
+const ENV_FILE_SAFE_CLIENT_ID_PATTERN = /^[A-Za-z0-9@._-]+$/;
+
+export async function writeAppConsumerCredentials(
+  consumer: AppConsumerSpec,
+  clientId: string,
+  clientSecret: string,
+): Promise<void> {
+  if (!ENV_FILE_SAFE_CLIENT_ID_PATTERN.test(clientId)) {
+    throw new Error(
+      `Client ID ${JSON.stringify(clientId)} contains characters that cannot be written to ${consumer.clientIdEnvPath}`,
+    );
+  }
+  const owner = resolvePasswdUser(await Deno.readTextFile("/etc/passwd"), consumer.user);
+  const access: CredentialFileAccess = { mode: 0o400, owner };
+  await writeCredentialFile(consumer.clientSecretPath, clientSecret, access);
+  await writeCredentialFile(consumer.clientIdEnvPath, `${consumer.clientIdVar}=${clientId}\n`, access);
 }
 
 // Returns the CLIENT_SECRET previously written to `path`, but only if it
@@ -1272,8 +1346,16 @@ async function convergeConfidentialApp(
       `CLIENT_SECRET=${clientSecret}`,
       "",
     ].join("\n"),
+    OPERATOR_ONLY_ACCESS,
   );
   console.log(`Wrote OIDC client credentials to ${spec.outputPath}`);
+
+  if (spec.consumer !== null) {
+    await writeAppConsumerCredentials(spec.consumer, clientId, clientSecret);
+    console.log(
+      `Wrote consumer credentials to ${spec.consumer.clientIdEnvPath} and ${spec.consumer.clientSecretPath}`,
+    );
+  }
 }
 
 async function convergePublicApp(

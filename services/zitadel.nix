@@ -13,6 +13,8 @@ let
 
   patPath = "/var/lib/zitadel/admin.pat";
 
+  consumerCredentialsDir = "/run/zitadel-clients";
+
   nullableOption =
     type: default: description:
     lib.mkOption {
@@ -404,6 +406,55 @@ let
             force a regeneration, invalidating every consumer's copy.
           '';
         };
+
+        consumer = lib.mkOption {
+          type = lib.types.nullOr (
+            lib.types.submodule {
+              options = {
+                service = lib.mkOption {
+                  type = lib.types.strMatching "[^/]+\\.service";
+                  description = "Systemd service unit that uses this confidential app (e.g. \"grafana.service\").";
+                  example = "grafana.service";
+                };
+
+                clientIdVar = lib.mkOption {
+                  type = lib.types.strMatching "[A-Za-z_][A-Za-z0-9_]*";
+                  description = "Environment variable name holding the OIDC client ID.";
+                  example = "GF_AUTH_GENERIC_OAUTH_CLIENT_ID";
+                };
+
+                user = lib.mkOption {
+                  type = lib.types.str;
+                  description = "System account the service runs as; owns the client secret file (mode 0400).";
+                  example = "grafana";
+                };
+
+                clientIdEnvPath = lib.mkOption {
+                  type = lib.types.str;
+                  readOnly = true;
+                  default = "${consumerCredentialsDir}/${name}.env";
+                  defaultText = lib.literalExpression ''"/run/zitadel-clients/''${name}.env"'';
+                  description = "Path to the env file setting `<clientIdVar>=<clientId>` (attached to `service` via `EnvironmentFile=`).";
+                };
+
+                clientSecretPath = lib.mkOption {
+                  type = lib.types.str;
+                  readOnly = true;
+                  default = "${consumerCredentialsDir}/${name}.secret";
+                  defaultText = lib.literalExpression ''"/run/zitadel-clients/''${name}.secret"'';
+                  description = "Path to the raw client secret file (mode 0400, owned by `user`, no trailing newline).";
+                };
+              };
+            }
+          );
+          default = null;
+          description = ''
+            Optional consumer wiring for a confidential app. Orders the service
+            after `zitadel-configure.service`, injects the client ID via
+            `EnvironmentFile=`, and writes the raw client secret to a file readable
+            only by `user`.
+          '';
+        };
       };
     }
   );
@@ -453,6 +504,38 @@ let
   };
 
   hasSamlApps = lib.any (project: project.samlApps != { }) (lib.attrValues cfg.projects);
+
+  consumerApps = lib.concatLists (
+    lib.mapAttrsToList (
+      projectName: project:
+      lib.mapAttrsToList (appName: app: { inherit projectName appName app; }) (
+        lib.filterAttrs (_: app: app.consumer != null) project.apps
+      )
+    ) cfg.projects
+  );
+
+  hasConsumerApps = consumerApps != [ ];
+
+  duplicateConsumerAppNames = lib.attrNames (
+    lib.filterAttrs (_: apps: lib.length apps > 1) (lib.groupBy (c: c.appName) consumerApps)
+  );
+
+  consumerAppOption =
+    c: "foundrix.services.zitadel.projects.${c.projectName}.apps.${c.appName}.consumer";
+
+  wireConsumerService = c: {
+    ${lib.removeSuffix ".service" c.app.consumer.service} = {
+      requires = [ cfg.configureService ];
+      after = [ cfg.configureService ];
+      serviceConfig.EnvironmentFile = lib.mkAfter [ c.app.consumer.clientIdEnvPath ];
+    };
+  };
+
+  configureWritablePaths = [
+    "/run/zitadel"
+    "/var/credentials"
+  ]
+  ++ lib.optional hasConsumerApps consumerCredentialsDir;
 
   dbPasswordSecret = config.foundrix.services.secrets."postgres-${cfg.database.name}-user-password";
 
@@ -553,6 +636,18 @@ let
           accessTokenType
           grantTypes
           ;
+        consumer =
+          if app.consumer != null then
+            {
+              inherit (app.consumer)
+                clientIdVar
+                user
+                clientIdEnvPath
+                clientSecretPath
+                ;
+            }
+          else
+            null;
       }) project.apps;
       samlApps = lib.mapAttrs (_: app: {
         inherit (app) metadataUrl;
@@ -951,248 +1046,286 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    foundrix.services.database.databases.${cfg.database.name} = {
-      user = cfg.database.name;
-      adminPrivileges = true;
-    };
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        assertions =
+          map (c: {
+            assertion = c.app.type == "confidential";
+            message = "${consumerAppOption c} is set, which requires the app type to be \"confidential\".";
+          }) consumerApps
+          ++ map (c: {
+            assertion = c.app.consumer.user != "";
+            message = "${consumerAppOption c}.user must name the system account the consumer service runs as.";
+          }) consumerApps
+          ++ map (c: {
+            assertion = builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" c.appName != null;
+            message = "${consumerAppOption c} is set, so the app name ${builtins.toJSON c.appName} names a file in ${consumerCredentialsDir} and must start with a letter or digit and contain only letters, digits, \".\", \"_\" and \"-\".";
+          }) consumerApps
+          ++ [
+            {
+              assertion = duplicateConsumerAppNames == [ ];
+              message = "foundrix.services.zitadel: apps with a consumer write their credentials to ${consumerCredentialsDir}/<app name>, so their names must be unique across projects. Duplicated: ${lib.concatStringsSep ", " duplicateConsumerAppNames}.";
+            }
+          ];
 
-    foundrix.services.secrets = {
-      zitadel-master-key = {
-        persistent = true;
-        length = 32;
-        binary = true;
-      };
-      zitadel-admin-password = {
-        persistent = true;
-        length = 24;
-        symbols = true;
-      };
-    }
-    // lib.mapAttrs' (
-      username: _:
-      lib.nameValuePair "zitadel-user-${username}-password" {
-        persistent = true;
-        length = 24;
-        symbols = true;
-      }
-    ) cfg.users;
-
-    services.zitadel = {
-      enable = true;
-      tlsMode = "external";
-      masterKeyFile = "/run/credentials/zitadel.service/master-key";
-      settings = {
-        Port = cfg.port;
-        ExternalDomain = cfg.webDomain;
-        ExternalPort = cfg.externalPort;
-        ExternalSecure = cfg.externalSecure;
-        Machine.Identification.Hostname.Enabled = true;
-        Machine.Identification.Webhook.Enabled = false;
-        ServicePing.Enabled = false;
-        DefaultInstance.DomainPolicy.ValidateOrgDomains = cfg.policies.domainPolicy.validateOrgDomains;
-        DefaultInstance.DomainPolicy.UserLoginMustBeDomain =
-          cfg.policies.domainPolicy.userLoginMustBeDomain;
-        DefaultInstance.LoginPolicy.AllowRegister = cfg.policies.loginPolicy.allowRegister;
-        DefaultInstance.LoginPolicy.AllowExternalIdp = cfg.policies.loginPolicy.allowExternalIdp;
-        DefaultInstance.LoginPolicy.ForceMFA = mfaFlags.forceMfa;
-        DefaultInstance.LoginPolicy.ForceMFALocalOnly = mfaFlags.forceMfaLocalOnly;
-        DefaultInstance.LoginPolicy.AllowDomainDiscovery = cfg.policies.loginPolicy.allowDomainDiscovery;
-        Database.postgres = {
-          Host = "/run/postgresql";
-          Port = 5432;
-          Database = cfg.database.name;
-          User.Username = cfg.database.name;
-          User.SSL.Mode = "disable";
-          Admin.Username = cfg.database.name;
-          Admin.SSL.Mode = "disable";
-          MaxOpenConns = 25;
-          MaxIdleConns = 10;
-          MaxConnLifetime = "1h";
-          MaxConnIdleTime = "5m";
+        foundrix.services.database.databases.${cfg.database.name} = {
+          user = cfg.database.name;
+          adminPrivileges = true;
         };
-      };
-      extraSettingsPaths = [ "/run/zitadel/db-config.yaml" ];
-      steps.FirstInstance = {
-        InstanceName = cfg.instanceName;
-        PatPath = patPath;
-        Org = {
-          Name = cfg.orgName;
-          Human = {
-            UserName = cfg.admin.username;
-            FirstName = cfg.admin.firstName;
-            LastName = cfg.admin.lastName;
-            Email.Address = cfg.admin.email;
-            Email.Verified = true;
+
+        foundrix.services.secrets = {
+          zitadel-master-key = {
+            persistent = true;
+            length = 32;
+            binary = true;
           };
-          Machine = {
-            Machine = {
-              Username = cfg.machineUser.username;
-              Name = cfg.machineUser.displayName;
-            };
-            Pat.ExpirationDate = "2099-01-01T00:00:00Z";
+          zitadel-admin-password = {
+            persistent = true;
+            length = 24;
+            symbols = true;
           };
-        };
-      };
-      extraStepsPaths = [ "/run/zitadel/admin-password.yaml" ];
-    };
-
-    systemd.services.zitadel-db-config = {
-      description = "Generate Zitadel runtime config from ephemeral secrets";
-      requires = config.foundrix.services.database.prerequisiteUnits ++ [
-        config.foundrix.services.secrets.zitadel-admin-password.service
-      ];
-      after = config.foundrix.services.database.prerequisiteUnits ++ [
-        config.foundrix.services.secrets.zitadel-admin-password.service
-      ];
-      before = [ "zitadel.service" ];
-      requiredBy = [ "zitadel.service" ];
-
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        RuntimeDirectory = "zitadel";
-        RuntimeDirectoryMode = "0750";
-        User = "zitadel";
-        LoadCredential = [
-          "admin-password:${config.foundrix.services.secrets.zitadel-admin-password.path}"
-        ];
-
-        ExecStart = pkgs.writeScript "generate-zitadel-runtime-config" ''
-          #!${lib.getExe python3}
-          import json, os
-          from pathlib import Path
-
-          db_password = Path("${dbPasswordSecret.path}").read_text()
-          Path("/run/zitadel/db-config.yaml").write_text(json.dumps({
-              "Database": {"postgres": {
-                  "User": {"Password": db_password},
-                  "Admin": {"Password": db_password},
-              }}
-          }))
-
-          cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "")
-          admin_password = Path(f"{cred_dir}/admin-password").read_text()
-          Path("/run/zitadel/admin-password.yaml").write_text(json.dumps({
-              "FirstInstance": {"Org": {"Human": {"Password": admin_password}}}
-          }))
-        '';
-      };
-    };
-
-    systemd.services.zitadel-ready = {
-      description = "Wait for Zitadel to be ready";
-      requires = [ "zitadel.service" ];
-      after = [ "zitadel.service" ];
-      requiredBy = [ "zitadel-configure.service" ];
-      before = [ "zitadel-configure.service" ];
-
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        TimeoutStartSec = "infinity";
-
-        ExecStart = pkgs.writeScript "zitadel-ready" ''
-          #!${lib.getExe python3}
-          import time, urllib.request, sys
-
-          url = "http://localhost:${toString cfg.port}/debug/healthz"
-          while True:
-              try:
-                  with urllib.request.urlopen(url, timeout=2) as resp:
-                      if resp.status == 200:
-                          print("Zitadel is ready")
-                          sys.exit(0)
-              except Exception:
-                  pass
-              time.sleep(1)
-        '';
-      };
-    };
-
-    systemd.services.zitadel-configure = {
-      description = "Apply declarative Zitadel configuration";
-      # Each declared user's password is generated before it can be set on the
-      # account being created.
-      requires = [ "zitadel-ready.service" ] ++ userPasswordServices;
-      after = [ "zitadel-ready.service" ] ++ userPasswordServices;
-      wantedBy = [ "multi-user.target" ];
-
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        TimeoutStartSec = "infinity";
-        ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net --allow-write=/run/zitadel,/var/credentials ${configureScript} configure ${desiredStateFile}";
-      };
-    };
-
-    # Zitadel reads the metadata of a SAML app from the service provider on
-    # another host, so a provider that is down fails this unit only.
-    # zitadel-configure and the units that require it still run.
-    systemd.services.zitadel-saml-apps = lib.mkIf hasSamlApps {
-      description = "Apply declarative Zitadel SAML apps";
-      requires = [ cfg.configureService ];
-      after = [ cfg.configureService ];
-      wantedBy = [ "multi-user.target" ];
-
-      unitConfig.StartLimitIntervalSec = 0;
-
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        Restart = "on-failure";
-        RestartSec = "10s";
-        ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net ${configureScript} saml-apps ${desiredStateFile}";
-      };
-    };
-
-    systemd.services.zitadel = {
-      requires = config.foundrix.services.database.prerequisiteUnits ++ [
-        "zitadel-db-config.service"
-        config.foundrix.services.secrets.zitadel-master-key.service
-      ];
-      after = config.foundrix.services.database.prerequisiteUnits ++ [
-        "zitadel-db-config.service"
-        config.foundrix.services.secrets.zitadel-master-key.service
-      ];
-      serviceConfig = {
-        BindReadOnlyPaths = [ "/run/postgresql" ];
-        StateDirectory = "zitadel";
-        LoadCredential = [
-          "master-key:${config.foundrix.services.secrets.zitadel-master-key.path}"
-        ];
-      };
-    };
-
-    services.caddy.virtualHosts.${cfg.webDomain} = lib.mkIf cfg.caddy.enable {
-      logFormat = lib.mkForce ''
-        level INFO
-        output stdout
-        format json
-      '';
-      extraConfig = ''
-        ${cfg.caddy.extraConfig}
-        header {
-          defer
-          -Server
-          -Via
         }
-
-        header {
-          Strict-Transport-Security "max-age=31536000"
-          X-Content-Type-Options nosniff
-        }
-
-        ${lib.optionalString cfg.privacyPolicy.enable ''
-          handle /privacy-policy {
-            root * ${privacyPolicyDir}
-            rewrite * /privacy-policy.html
-            file_server
+        // lib.mapAttrs' (
+          username: _:
+          lib.nameValuePair "zitadel-user-${username}-password" {
+            persistent = true;
+            length = 24;
+            symbols = true;
           }
-        ''}
+        ) cfg.users;
 
-        reverse_proxy localhost:${toString cfg.port}
-      '';
-    };
-  };
+        services.zitadel = {
+          enable = true;
+          tlsMode = "external";
+          masterKeyFile = "/run/credentials/zitadel.service/master-key";
+          settings = {
+            Port = cfg.port;
+            ExternalDomain = cfg.webDomain;
+            ExternalPort = cfg.externalPort;
+            ExternalSecure = cfg.externalSecure;
+            Machine.Identification.Hostname.Enabled = true;
+            Machine.Identification.Webhook.Enabled = false;
+            ServicePing.Enabled = false;
+            DefaultInstance.DomainPolicy.ValidateOrgDomains = cfg.policies.domainPolicy.validateOrgDomains;
+            DefaultInstance.DomainPolicy.UserLoginMustBeDomain =
+              cfg.policies.domainPolicy.userLoginMustBeDomain;
+            DefaultInstance.LoginPolicy.AllowRegister = cfg.policies.loginPolicy.allowRegister;
+            DefaultInstance.LoginPolicy.AllowExternalIdp = cfg.policies.loginPolicy.allowExternalIdp;
+            DefaultInstance.LoginPolicy.ForceMFA = mfaFlags.forceMfa;
+            DefaultInstance.LoginPolicy.ForceMFALocalOnly = mfaFlags.forceMfaLocalOnly;
+            DefaultInstance.LoginPolicy.AllowDomainDiscovery = cfg.policies.loginPolicy.allowDomainDiscovery;
+            Database.postgres = {
+              Host = "/run/postgresql";
+              Port = 5432;
+              Database = cfg.database.name;
+              User.Username = cfg.database.name;
+              User.SSL.Mode = "disable";
+              Admin.Username = cfg.database.name;
+              Admin.SSL.Mode = "disable";
+              MaxOpenConns = 25;
+              MaxIdleConns = 10;
+              MaxConnLifetime = "1h";
+              MaxConnIdleTime = "5m";
+            };
+          };
+          extraSettingsPaths = [ "/run/zitadel/db-config.yaml" ];
+          steps.FirstInstance = {
+            InstanceName = cfg.instanceName;
+            PatPath = patPath;
+            Org = {
+              Name = cfg.orgName;
+              Human = {
+                UserName = cfg.admin.username;
+                FirstName = cfg.admin.firstName;
+                LastName = cfg.admin.lastName;
+                Email.Address = cfg.admin.email;
+                Email.Verified = true;
+              };
+              Machine = {
+                Machine = {
+                  Username = cfg.machineUser.username;
+                  Name = cfg.machineUser.displayName;
+                };
+                Pat.ExpirationDate = "2099-01-01T00:00:00Z";
+              };
+            };
+          };
+          extraStepsPaths = [ "/run/zitadel/admin-password.yaml" ];
+        };
+
+        systemd.services.zitadel-db-config = {
+          description = "Generate Zitadel runtime config from ephemeral secrets";
+          requires = config.foundrix.services.database.prerequisiteUnits ++ [
+            config.foundrix.services.secrets.zitadel-admin-password.service
+          ];
+          after = config.foundrix.services.database.prerequisiteUnits ++ [
+            config.foundrix.services.secrets.zitadel-admin-password.service
+          ];
+          before = [ "zitadel.service" ];
+          requiredBy = [ "zitadel.service" ];
+
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            RuntimeDirectory = "zitadel";
+            RuntimeDirectoryMode = "0750";
+            User = "zitadel";
+            LoadCredential = [
+              "admin-password:${config.foundrix.services.secrets.zitadel-admin-password.path}"
+            ];
+
+            ExecStart = pkgs.writeScript "generate-zitadel-runtime-config" ''
+              #!${lib.getExe python3}
+              import json, os
+              from pathlib import Path
+
+              db_password = Path("${dbPasswordSecret.path}").read_text()
+              Path("/run/zitadel/db-config.yaml").write_text(json.dumps({
+                  "Database": {"postgres": {
+                      "User": {"Password": db_password},
+                      "Admin": {"Password": db_password},
+                  }}
+              }))
+
+              cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "")
+              admin_password = Path(f"{cred_dir}/admin-password").read_text()
+              Path("/run/zitadel/admin-password.yaml").write_text(json.dumps({
+                  "FirstInstance": {"Org": {"Human": {"Password": admin_password}}}
+              }))
+            '';
+          };
+        };
+
+        systemd.services.zitadel-ready = {
+          description = "Wait for Zitadel to be ready";
+          requires = [ "zitadel.service" ];
+          after = [ "zitadel.service" ];
+          requiredBy = [ "zitadel-configure.service" ];
+          before = [ "zitadel-configure.service" ];
+
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            TimeoutStartSec = "infinity";
+
+            ExecStart = pkgs.writeScript "zitadel-ready" ''
+              #!${lib.getExe python3}
+              import time, urllib.request, sys
+
+              url = "http://localhost:${toString cfg.port}/debug/healthz"
+              while True:
+                  try:
+                      with urllib.request.urlopen(url, timeout=2) as resp:
+                          if resp.status == 200:
+                              print("Zitadel is ready")
+                              sys.exit(0)
+                  except Exception:
+                      pass
+                  time.sleep(1)
+            '';
+          };
+        };
+
+        systemd.services.zitadel-configure = {
+          description = "Apply declarative Zitadel configuration";
+          # Each declared user's password is generated before it can be set on the
+          # account being created.
+          requires = [ "zitadel-ready.service" ] ++ userPasswordServices;
+          after = [
+            "zitadel-ready.service"
+          ]
+          ++ userPasswordServices
+          ++ lib.optional hasConsumerApps "nss-user-lookup.target";
+          wants = lib.optional hasConsumerApps "nss-user-lookup.target";
+          wantedBy = [ "multi-user.target" ];
+
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            TimeoutStartSec = "infinity";
+            ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net --allow-write=${lib.concatStringsSep "," configureWritablePaths} ${configureScript} configure ${desiredStateFile}";
+          };
+        };
+
+        systemd.tmpfiles.settings.zitadel-clients = lib.mkIf hasConsumerApps {
+          ${consumerCredentialsDir}.d = {
+            mode = "0755";
+            user = "root";
+            group = "root";
+          };
+        };
+
+        # Zitadel reads the metadata of a SAML app from the service provider on
+        # another host, so a provider that is down fails this unit only.
+        # zitadel-configure and the units that require it still run.
+        systemd.services.zitadel-saml-apps = lib.mkIf hasSamlApps {
+          description = "Apply declarative Zitadel SAML apps";
+          requires = [ cfg.configureService ];
+          after = [ cfg.configureService ];
+          wantedBy = [ "multi-user.target" ];
+
+          unitConfig.StartLimitIntervalSec = 0;
+
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            Restart = "on-failure";
+            RestartSec = "10s";
+            ExecStart = "${lib.getExe pkgs.deno} run --allow-read --allow-net ${configureScript} saml-apps ${desiredStateFile}";
+          };
+        };
+
+        systemd.services.zitadel = {
+          requires = config.foundrix.services.database.prerequisiteUnits ++ [
+            "zitadel-db-config.service"
+            config.foundrix.services.secrets.zitadel-master-key.service
+          ];
+          after = config.foundrix.services.database.prerequisiteUnits ++ [
+            "zitadel-db-config.service"
+            config.foundrix.services.secrets.zitadel-master-key.service
+          ];
+          serviceConfig = {
+            BindReadOnlyPaths = [ "/run/postgresql" ];
+            StateDirectory = "zitadel";
+            LoadCredential = [
+              "master-key:${config.foundrix.services.secrets.zitadel-master-key.path}"
+            ];
+          };
+        };
+
+        services.caddy.virtualHosts.${cfg.webDomain} = lib.mkIf cfg.caddy.enable {
+          logFormat = lib.mkForce ''
+            level INFO
+            output stdout
+            format json
+          '';
+          extraConfig = ''
+            ${cfg.caddy.extraConfig}
+            header {
+              defer
+              -Server
+              -Via
+            }
+
+            header {
+              Strict-Transport-Security "max-age=31536000"
+              X-Content-Type-Options nosniff
+            }
+
+            ${lib.optionalString cfg.privacyPolicy.enable ''
+              handle /privacy-policy {
+                root * ${privacyPolicyDir}
+                rewrite * /privacy-policy.html
+                file_server
+              }
+            ''}
+
+            reverse_proxy localhost:${toString cfg.port}
+          '';
+        };
+      }
+      { systemd.services = lib.mkMerge (map wireConsumerService consumerApps); }
+    ]
+  );
 }

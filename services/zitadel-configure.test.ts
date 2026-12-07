@@ -1,12 +1,15 @@
-import { deepStrictEqual, rejects } from "node:assert/strict";
+import { deepStrictEqual, rejects, throws } from "node:assert/strict";
 import {
+  type AppConsumerSpec,
   convergeLoginPolicy,
   convergeOrgBranding,
   convergeOrgPasswordComplexity,
   convergeSamlApps,
   type DesiredState,
   type ProjectSpec,
+  resolvePasswdUser,
   type SamlAppClient,
+  writeAppConsumerCredentials,
   ZitadelClient,
 } from "./zitadel-configure.ts";
 
@@ -306,3 +309,142 @@ Deno.test("enables domain discovery that proto3 omits as false", async () => {
     ["PUT", "/admin/v1/policies/login", { ...undeclaredLoginPolicyUpdate, ...defaultLoginPolicy }],
   ]);
 });
+
+const passwd = [
+  "root:x:0:0:System administrator:/root:/run/current-system/sw/bin/bash",
+  "grafana-agent:x:971:971::/var/empty:/run/current-system/sw/bin/nologin",
+  "grafana:x:973:970::/var/lib/grafana:/run/current-system/sw/bin/nologin",
+  "",
+].join("\n");
+
+Deno.test("resolves the uid and gid of the named account, not of one sharing its prefix", () => {
+  deepStrictEqual(resolvePasswdUser(passwd, "grafana"), { uid: 973, gid: 970 });
+});
+
+Deno.test("refuses an account missing from passwd", () => {
+  throws(() => resolvePasswdUser(passwd, "prometheus"), {
+    message: "System account prometheus is not listed in /etc/passwd",
+  });
+});
+
+Deno.test("refuses an account listed more than once", () => {
+  throws(() => resolvePasswdUser(`${passwd}grafana:x:974:974::/:/bin/false\n`, "grafana"), {
+    message: "System account grafana is listed 2 times in /etc/passwd",
+  });
+});
+
+for (
+  const [defect, entry] of [
+    ["a non-numeric uid", "grafana:x:abc:970::/var/lib/grafana:/bin/false"],
+    ["a negative gid", "grafana:x:973:-1::/var/lib/grafana:/bin/false"],
+    ["missing fields", "grafana:x:973:970"],
+  ] as const
+) {
+  Deno.test(`refuses a passwd entry with ${defect}`, () => {
+    throws(() => resolvePasswdUser(`${entry}\n`, "grafana"), {
+      message: "The /etc/passwd entry of system account grafana is malformed",
+    });
+  });
+}
+
+const grafanaConsumer: AppConsumerSpec = {
+  clientIdVar: "GF_AUTH_GENERIC_OAUTH_CLIENT_ID",
+  user: "grafana",
+  clientIdEnvPath: "/run/zitadel-clients/grafana.env",
+  clientSecretPath: "/run/zitadel-clients/grafana.secret",
+};
+
+async function recordFileSystemCalls(write: () => Promise<void>): Promise<Call[]> {
+  const calls: Call[] = [];
+  const replacements: Record<string, unknown> = {
+    readTextFile: (path: string) =>
+      path === "/etc/passwd" ? Promise.resolve(passwd) : Promise.reject(new Deno.errors.NotFound(path)),
+    mkdir: (path: string) => {
+      calls.push(["mkdir", path]);
+      return Promise.resolve();
+    },
+    open: (path: string, options: Deno.OpenOptions) => {
+      calls.push(["open", path, options]);
+      return Promise.resolve({
+        write: (bytes: Uint8Array) => {
+          calls.push(["write", path, new TextDecoder().decode(bytes)]);
+          return Promise.resolve(bytes.length);
+        },
+        sync: () => {
+          calls.push(["sync", path]);
+          return Promise.resolve();
+        },
+        close: () => {
+          calls.push(["close", path]);
+        },
+      });
+    },
+    chown: (path: string, uid: number, gid: number) => {
+      calls.push(["chown", path, uid, gid]);
+      return Promise.resolve();
+    },
+    chmod: (path: string, mode: number) => {
+      calls.push(["chmod", path, mode]);
+      return Promise.resolve();
+    },
+    rename: (from: string, to: string) => {
+      calls.push(["rename", from, to]);
+      return Promise.resolve();
+    },
+  };
+  const originals = Object.keys(replacements).map((name) => [name, Object.getOwnPropertyDescriptor(Deno, name)] as const);
+  for (const [name, value] of Object.entries(replacements)) {
+    Object.defineProperty(Deno, name, { value, configurable: true, writable: true });
+  }
+  try {
+    await write();
+  } finally {
+    for (const [name, descriptor] of originals) {
+      if (descriptor !== undefined) Object.defineProperty(Deno, name, descriptor);
+    }
+  }
+  return calls;
+}
+
+function credentialFileWrite(path: string, contents: string): Call[] {
+  const tmp = `${path}.tmp.${Deno.pid}`;
+  return [
+    ["mkdir", "/run/zitadel-clients"],
+    ["open", tmp, { write: true, createNew: true, mode: 0o600 }],
+    ["write", tmp, contents],
+    ["sync", tmp],
+    ["close", tmp],
+    ["chmod", tmp, 0o400],
+    ["chown", tmp, 973, 970],
+    ["rename", tmp, path],
+  ];
+}
+
+Deno.test("hands the consumer account its raw secret and client ID env file, readable by that account only", async () => {
+  const calls = await recordFileSystemCalls(() =>
+    writeAppConsumerCredentials(grafanaConsumer, "312345678@monitoring", "s3cr$t with spaces")
+  );
+  deepStrictEqual(calls, [
+    ...credentialFileWrite("/run/zitadel-clients/grafana.secret", "s3cr$t with spaces"),
+    ...credentialFileWrite(
+      "/run/zitadel-clients/grafana.env",
+      "GF_AUTH_GENERIC_OAUTH_CLIENT_ID=312345678@monitoring\n",
+    ),
+  ]);
+});
+
+for (
+  const [content, clientId] of [
+    ["a newline", "312345678@monitoring\nLD_PRELOAD=/tmp/evil.so"],
+    ["a shell expansion", "312345678@$(reboot)"],
+  ] as const
+) {
+  Deno.test(`writes no consumer credential for a client ID containing ${content}`, async () => {
+    const calls = await recordFileSystemCalls(() =>
+      rejects(writeAppConsumerCredentials(grafanaConsumer, clientId, "secret"), {
+        message: `Client ID ${JSON.stringify(clientId)} contains characters that cannot be written to /run/zitadel-clients/grafana.env`,
+      })
+    );
+    deepStrictEqual(calls, []);
+  });
+}
