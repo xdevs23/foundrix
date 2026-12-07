@@ -21,12 +21,12 @@
       # chore: update from https://github.com/openrazer/openrazer/releases
       # gh api repos/openrazer/openrazer/releases/latest --jq .tag_name
       # nix store prefetch-file --unpack --json https://github.com/openrazer/openrazer/archive/refs/tags/v<TAG>.tar.gz | jq -r .hash
-      openrazerVersion = "3.12.4";
+      openrazerVersion = "3.12.5";
       openrazerSrc = pkgsUnstable.fetchFromGitHub {
         owner = "openrazer";
         repo = "openrazer";
         tag = "v${openrazerVersion}";
-        hash = "sha256-WgDYs0ehnzWlX/wvfur0UhFLbZv7jZ6FMybqDaFDuLg=";
+        hash = "sha256-c54ZMpL99wMlVIxcNryj6DZBFFWgOD1QZ9YkTLtl7kA=";
       };
     in
     {
