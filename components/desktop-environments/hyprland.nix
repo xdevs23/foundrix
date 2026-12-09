@@ -3,7 +3,6 @@
   pkgsUnstable,
   lib,
   config,
-  inputs,
   mkConfigurableUsersOption,
   applyHomeManagerUsers,
   namespaced,
@@ -171,7 +170,7 @@ in
     lockscreen = lib.mkOption {
       type = lib.types.package;
       default = pkgs.hyprlock;
-      description = "Lockscreen package (e.g. hyprlock or quickshell-lockscreen)";
+      description = "Lockscreen package (e.g. hyprlock)";
     };
     execOnce = lib.mkOption {
       type = with lib.types; listOf str;
@@ -234,7 +233,7 @@ in
     hyprWorkspacedOnReconnectRestart = lib.mkOption {
       type = with lib.types; nullOr str;
       default = null;
-      description = "Systemd user service to restart when Hyprland IPC reconnects (e.g. 'quickshell-topbar.service')";
+      description = "Systemd user service to restart when Hyprland IPC reconnects (e.g. 'waybar.service')";
     };
   };
 
@@ -397,7 +396,6 @@ in
           })
           [
             "topbar"
-            "quickshell"
           ];
 
       windowRules = [
@@ -917,7 +915,6 @@ in
         home.packages = [
           hyprWorkspaced
           pkgs.cava
-          inputs.quickshell.packages.${pkgs.stdenv.hostPlatform.system}.default
         ];
         services.gnome-keyring.enable = true;
       };
