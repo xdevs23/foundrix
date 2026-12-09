@@ -8,7 +8,7 @@
 }:
 {
   imports = [
-    foundrixModules.config.security.pam-login-limits
+    foundrixModules.config.security.open-file-limits
     foundrixModules.config.oomd
     foundrixModules.config.networking.network-manager
     foundrixModules.config.networking.network-discovery

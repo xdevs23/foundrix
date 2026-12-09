@@ -4,7 +4,7 @@
     linux-fs
     linux-kernel
     network
-    pam-login-limits
+    open-file-limits
     userspace
   ];
 }
