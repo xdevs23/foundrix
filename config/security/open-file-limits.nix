@@ -1,6 +1,7 @@
 { lib, ... }:
 let
   openFileLimit = 2097152;
+  selectFdSetSize = 1024;
 in
 {
   security.pam.loginLimits = [
@@ -12,5 +13,5 @@ in
     }
   ];
 
-  systemd.settings.Manager.DefaultLimitNOFILE = lib.mkDefault openFileLimit;
+  systemd.settings.Manager.DefaultLimitNOFILE = lib.mkDefault "${toString selectFdSetSize}:${toString openFileLimit}";
 }
