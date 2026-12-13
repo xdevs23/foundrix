@@ -273,9 +273,11 @@ in
       exec = command: { exec = command; };
       lua = expression: { lua = expression; };
       focus = direction: lua ''hl.dsp.focus({ direction = "${direction}" })'';
+      # Hyprland 0.57.2 rejects cursor.zoom_factor outside [1, 10]
+      # (https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/config/values/ConfigValues.cpp, checked 2026-12-13).
       zoomBy =
         factor:
-        lua ''function() hl.config({ cursor = { zoom_factor = hl.get_config("cursor.zoom_factor") * ${factor} } }) end'';
+        lua ''function() hl.config({ cursor = { zoom_factor = math.min(10, math.max(1, hl.get_config("cursor.zoom_factor") * ${toLua factor})) } }) end'';
       zoomReset = lua "function() hl.config({ cursor = { zoom_factor = 1 } }) end";
 
       # The module's own bindings and the extra ones take this one path into
@@ -364,9 +366,9 @@ in
         (bind "XF86AudioStop" (exec "${playerctl} stop"))
         (bind "XF86AudioPrev" (exec "${playerctl} previous"))
         (bind "XF86AudioNext" (exec "${playerctl} next"))
-        (bind "${mod} + mouse_down" (zoomBy "1.1"))
-        (bind "${mod} + mouse_up" (zoomBy "0.9"))
-        (bind "${mod} + SHIFT + plus" (zoomBy "1.1"))
+        (bind "${mod} + mouse_down" (zoomBy 1.1))
+        (bind "${mod} + mouse_up" (zoomBy 0.9))
+        (bind "${mod} + SHIFT + plus" (zoomBy 1.1))
 
         (bind "${mod} + SHIFT + mouse_up" zoomReset)
         (bind "${mod} + SHIFT + mouse_down" zoomReset)
@@ -375,10 +377,10 @@ in
         (bind "${mod} + SHIFT + 0" zoomReset)
       ]
       ++ [
-        (repeating "${mod} + equal" (zoomBy "1.1"))
-        (repeating "${mod} + minus" (zoomBy "0.9"))
-        (repeating "${mod} + KP_ADD" (zoomBy "1.1"))
-        (repeating "${mod} + KP_SUBTRACT" (zoomBy "0.9"))
+        (repeating "${mod} + equal" (zoomBy 1.1))
+        (repeating "${mod} + minus" (zoomBy 0.9))
+        (repeating "${mod} + KP_ADD" (zoomBy 1.1))
+        (repeating "${mod} + KP_SUBTRACT" (zoomBy 0.9))
       ]
       ++ [
         # The drag and resize dispatchers follow the mouse while the keys are held
